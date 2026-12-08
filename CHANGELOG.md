@@ -7,6 +7,244 @@ patch for corrections that change nothing you would have written differently.
 The same version is published to both distributions — the Claude skill and the Gemini gem — from
 the same source.
 
+## 6.0.0 — 2026-12-08
+
+**New passwords follow a stricter policy** (`references/security.md`, User passwords): 12
+characters at least, none from a public list of breached passwords, none containing the company,
+the login or the user's name. `POST /users`, `PATCH /users/{user_id}` and `PATCH /me` answer `400`
+with `INVALID_PASSWORD`, `INVALID_PASSWORD__COMPROMISED` or `INVALID_PASSWORD__CONTEXT`;
+`password_rule_min_size` below 12 answers `INVALID_PASSWORD_RULE_MIN_SIZE`. Passwords are no
+longer trimmed, at creation or at sign-in. Existing passwords keep working.
+
+**Plain HTTP is refused** (`references/api.md`, Authentication): `http://api.streamlike.com`
+answers `403` instead of redirecting to HTTPS.
+
+**Send the open engagement segment when nothing will extend it** (`references/analytics.md`,
+Reporting engagement from your own player): on a pause, at the end of the media, and when the page
+is hidden or unloaded, with a keepalive request. A player that only reports at a fixed cadence loses
+the last seconds of every playback. The Streamlike player does so itself.
+
+**A viewer who watched to the end starts again from the start** (`references/analytics.md`,
+Identifying a viewer): the Streamlike player opened with a `user_token` resumes on the last position
+seen, except in the two closing seconds of the media. `/ws/resume` still answers the last position.
+
+**A referrer rule now decides who may frame the player** (`references/security.md`, new sections
+"Where a referrer-protected media can be embedded" and "What the player pages send"). A media with
+a referrer rule can only be embedded in an iframe from the hosts of the rule, and the browser
+checks every ancestor, not only the parent: a listed page itself framed by an unlisted portal stops
+playing until the portal's host joins the rule. `/play` still answers `200` in that case, so a
+`HEAD` probe does not see it. The player pages also carry a `Content-Security-Policy` and
+`Referrer-Policy: strict-origin-when-cross-origin`; a custom HTML tag of a Google Tag Manager
+container has to carry the page's nonce. Major because a referrer rule changes meaning: an embed
+that plays today through an unlisted ancestor stops. Not in production yet when this entry was
+written.
+
+**Only the embedding page drives the player** (`references/player-embed.md`, Controlling the player
+from the page). The player takes `postMessage` commands from the window right above its iframe only,
+and addresses its events to that page's origin instead of any origin: a sibling iframe or a page
+further up is no longer heard nor answered. Numeric commands take a JSON number or a plain decimal
+string. Under `referrerpolicy="no-referrer"` or `"same-origin"` on the iframe, Firefox gets its
+events once the page has sent a first command, and the `ready` of the first media is lost. The
+waiting room of a live follows the same rule: its `live-pending` and `live-ended` go to the origin
+of the embedding page, and in that Firefox case it answers the first message of the page after each
+reload. A page without an origin (sandboxed iframe without `allow-same-origin`, `data:` URL) gets no
+event. Not in production yet when this entry was written.
+
+**A search term holds 255 characters, a SCORM package keeps the player parameters only, the oEmbed
+markup is escaped, an attachment of an unknown type is an octet stream** (`references/api.md`,
+Listing, paging and shaping, and Four responses that are not the shape you expect; `references/webservices.md`,
+`/ws/playlist`; `references/feeds.md`, mRSS and SCORM; `references/player-embed.md`, oEmbed).
+API 5.89: `search` over 255 characters answers `400 INVALID_PARAMETER` on every list that takes it.
+Webservices 5.30: `query` over 255 characters answers `404` on `/ws/playlist` and `/ws/rss`. Both
+used to be searched, or to answer `500` once long enough. `GET /medias/{media_id}/scorm` forwards
+to the iframe of the package the parameters the player knows and nothing else; `med_id`,
+`permalink` and `live_id` are ignored, the package plays the media of the path. The `html` of an
+oEmbed answer escapes the address of its iframe (`&amp;` between the parameters when `maxwidth` or
+`maxheight` is passed), and an oEmbed error asked in `format=xml` is an XML document instead of an
+empty body. `GET /medias/{media_id}/attachments/{position}/file` and its hibernation twin serve a
+file name extension outside their short list as `application/octet-stream` instead of `video/mpeg`;
+the filename in `Content-Disposition` remains what to read. Not in production yet when this entry
+was written.
+
+**A number of the player stays in its range, a tracking identifier in its character set**
+(`references/player-embed.md`, Every player parameter; `references/analytics.md`, Third-party
+tracking). On the player URL, a number outside the range of its parameter is ignored, as a value of
+the wrong type already was: `volume` goes from 0 to 1, `logo_alpha` and `background_opacity` from 0
+to 100, `subtitles_size` from 0 to 20, `max_width` and `max_height` start at 1, `inline_throttling`,
+`live_wait` and `sltoken_duration` at 0; `throttling` still takes a negative number. `volume=50`
+used to reach the player, which could not apply it: send `volume=0.5`. API 5.89: the same ranges
+hold in the `settings` of `/playersettings`, where a number outside answers `400 INVALID_FORM`
+with `INVALID_SETTINGS_` and the name of the parameter; and the identifiers of a tracking
+(`/trackings`) take letters, digits, dot, underscore and hyphen only (a Google Analytics account
+and an AT Internet campaign also take a space inside the name), a Matomo address
+being `http://`, `https://` or `//` and a host. Not in production yet when this entry was written.
+
+**The file content must match the media type** (`references/api.md`, "Any container the encoder
+reads is accepted"). API 5.89: a file uploaded or taken from the FTP watchfolder answers
+`400 INVALID_FORM` with `INVALID_SOURCE_ENCODE_CONTENT` when it carries a video stream for an audio
+media (a video renamed `.mp3`) or only sound for a video media (an mp3 renamed `.mp4`); embedded
+cover art is still accepted. An integration that relied on the extension alone now gets a refusal it
+should handle. Not in production yet when this entry was written.
+
+## 5.25.0 — 2026-12-01
+
+**A query parameter of the wrong shape** (`references/api.md`, Listing, paging and shaping; Status
+codes and errors). API 5.88: a list sent to a filter that takes one value, a list inside a list and
+a sort that is not a string answer `400 INVALID_PARAMETER` or `400 INVALID_SORTS` instead of `500`.
+`encoded[]=1` and the other boolean filters used to answer `200` with the filter ignored, and now
+answer `400`: send `encoded=1`. Minor because an error code is added. Not in production yet when
+this entry was written.
+
+**What a redirection of the player keeps** (`references/player-embed.md`, Player URLs). The password
+page, the iframe of a webinar and the scheduler of a streamout keep only the parameters of the player
+in the URL they rebuild: a name of your own is dropped, `utm_source` is kept. Not in production yet
+when this entry was written.
+
+## 5.24.0 — 2026-12-01
+
+**What a skin may load, and the name of an attachment** (`references/player-embed.md`,
+`references/api.md`). API 5.87: an uploaded skin may fetch only relative paths, the platform CDN,
+Google Fonts and `data:` URIs of pictures and fonts, in https; anything else is refused with an
+`INVALID_SKIN_*` code, so a skin that loaded a font from its owner's server must inline it. An
+attachment is stored under the extension of its content, not of the name sent, so `filename` and
+`public_url` are read back from the response. An SVG logo is stored cleaned (scripts, event
+handlers and outside references removed), refused with `INVALID_SVG_CONTENT` when it is no SVG
+document; the bundle does not describe logo uploads, so nothing else changes. Minor because rules
+are added on existing endpoints and no recipe changes meaning. Not in production yet when this entry
+was written.
+
+## 5.23.0 — 2026-12-01
+
+**The API no longer answers a browser on your site** (`SKILL.md`, rules). API 5.86, webservices
+5.29. It used to send back any `Origin` in `Access-Control-Allow-Origin`; it now names only the
+Streamlike back-office, so a call from a page of yours fails in the browser. The rule that the API
+never runs in a browser was already there, nothing changes for an integration that keeps it. The
+webservices and `/play` answer `Access-Control-Allow-Origin: *`, a fixed value, and stay readable
+from any site; their XML answers now carry `charset=UTF-8`. Not in production yet when this entry
+was written.
+
+## 5.22.0 — 2026-11-23
+
+**Synthetic-voice dubbing produces an audio description, and reads closed captions**
+(`references/api.md`, Synthetic-voice dubbing, new subsection "Audio description"; Endpoint map).
+API 5.84. The dubbing calls take two new tokens: a closed-captions file as source (`fr-cc`) and
+an audio description as target (`fr-ad`), in the body and as `{lang}` of
+`/medias/{media_id}/dubbings/{lang}…`.
+
+- an audio description is launched with `{"source_lang": "fr-cc", "languages": ["fr-ad"],
+  "speakers": {"fr-ad": {"1": {…}}}, "mix_track": "fr"}`: each cue of the captions file is said as
+  written, with no translation, by one voice, over the audio track `mix_track` names, kept at
+  100 %. The target stands alone in `languages` and in the language of the script; new refusal
+  `400 INVALID_MIX_TRACK`,
+- every dubbed track carries `kind` (`audio` or `description`), and an audio description carries
+  `mix_track`; `fr` and `fr-ad` coexist on a media,
+- `GET /medias/{media_id}/dubbing/context`: `subtitles` lists the `-cc` files, every entry
+  carries `captions`, a `-cc` entry carries `speech_overlaps` (the descriptions that would be said
+  over speech), and each entry of `media.audio_tracks` carries `description`,
+- a closed-captions file is a source for an ordinary dubbing too; its translation is written as
+  ordinary subtitles of the target language,
+- once the audio description is published, its captions file may be replaced or deleted: the
+  track stays.
+
+Code that dubs has nothing to change. Code that lists `subtitles` of the context as dubbing
+sources now meets the `-cc` entries, and code that reads the dubbed tracks may meet a `lang` of
+five characters.
+
+**Tokens: the AI requests of the StreamApps are read like any other consumption**
+(`references/api.md`, Tokens). API 5.84. A company pays the requests its StreamApps send to an AI
+with the tokens that pay its transcriptions and its dubbings: no option to carry, the balance is
+the only bar. Nothing in the API launches such a request; three reading calls say what they cost:
+
+- `GET /companies/tokens/usage`: every period carries `ai` beside `stt` and `tts`, `0` without
+  any request,
+- `GET /companies/tokens/acts`: one entry per request, `kind` and `service` `ai`, no media; every
+  entry carries `app` and `nature`, `null` on anything but an AI request,
+- `GET /companies/tokens/movements`: `service` takes the value `ai`, on the entries and as a
+  filter; the `reference` of such an entry starts with `ai:` and its `subject` carries `app` and
+  `nature` on top of its four keys.
+
+**Tokens: the ledger answers one entry per act** (`references/api.md`, Tokens). API 5.84.
+`GET /companies/tokens/movements` no longer answers one line per movement: the estimate reserved
+when an act is launched and what closed it are one entry, whose `tokens` is their sum (reserved
+at 79, settled at 3: one entry of −3). This changes what existing code reads:
+
+- `type` is `credit`, `consumption`, `pending` or `released`; `reservation`, `settlement` and
+  `release` are gone, as values and as a `type` filter (`400 INVALID_TYPE`),
+- `tokens` is the real cost of a `consumption`, the estimate of a `pending` act, `0` on a
+  `released` one; code that added up the lines of a `reference` reads the entry instead,
+- `created_at` is the launch of the act; the entries are sorted on the last time they were
+  written about, and `balance_after`, `from` and `to` bear on that moment,
+- `total_count` and the pages count entries.
+
+`GET /companies/tokens/balance` answers every company, whatever its options, and `low` is true
+only when the balance is under `threshold` **and** the company already had tokens (at least one
+movement): a company that never had any reads `balance` 0 and `low` false, where it read `low`
+true. Same for `tokens` in `GET /medias/{media_id}/dubbing/context`. Code that showed "running
+low" on `low` keeps working; code that read `low` false as "can launch" must read `enough` of the
+estimate instead.
+
+**Multi-track audio, automatic transcription and synthetic-voice dubbing take no company option**
+(`references/api.md`, Synthetic-voice dubbing). API 5.84. Every company has the three; a
+transcription and a dubbing are held to the token balance alone. `400 INVALID_COMPANY_OPTIONS` is
+no longer answered by the audio track calls (`/medias/{media_id}/audio-tracks…`,
+`POST /medias/{media_id}/video/replace`), by `POST /medias/{media_ids}/actions/speechtotext`, nor
+by the dubbing calls, with one exception: a launch that asks for a speaker's own voice
+(`preserve_original`) from a company without the voice option. `manageable` and `promotable` of
+`GET /medias/{media_id}/audio-tracks` no longer depend on an option, and `gladia_enabled` of a
+live is accepted from every company (`OPTION_SPEECHTOTEXT_REQUIRED` is gone). Code that handled
+these refusals keeps working, it simply stops meeting them.
+
+**A source is an audio or a video file, and the file is read when it is sent**
+(`references/api.md`, uploads). Until now only the extension was checked. A `media_file` or a
+`media_ftp_filename` that is neither an audio nor a video file — an image, a PDF, anything with no
+audio and no video stream, whatever its name — is refused with `400 INVALID_FORM` and
+`INVALID_SOURCE_ENCODE_MEDIA_TYPE`, and no media is created. An audio file and a video without an
+audio track pass as before. A `media_url` is not read when sent: such a file still fails at
+encoding, and when `source[encode][speech_to_text]` was asked with it the transcription is turned
+off once downloaded, with no token debited and a notification to the user who sent it. A file
+dropped in the FTP watchfolder is read too, and goes to `4_ProcessedError`. Hibernations are not
+concerned. `INVALID_SPEECHTOTEXT_DURATION` is no longer answered.
+
+**A source cut short is refused, and a failed encoding can say why** (`references/api.md`,
+uploads). API 5.84. An MP4 or MOV whose data stops before the end its header announces (more than
+2 s or 5 % missing, or more than 30 s) is refused: a `media_file` or a `media_ftp_filename` answers
+`400 INVALID_SOURCE_TRUNCATED` with `readable_duration` and `announced_duration` in `data`
+(seconds), and no media is created; a `media_url` fails once downloaded, with
+`source.encoding_error` `{"code": "SOURCE_TRUNCATED", "readable_duration", "announced_duration"}`
+on the media and `error=SOURCE_TRUNCATED` beside `res=ko` on the callbacks. Any failed download of
+a `media_url` or an FTP file now calls the callbacks with `res=ko`, where it called nothing.
+
+**A media can be offered in several languages, its name and description translated in each**
+(`references/api.md`, Media in several languages). API 5.84. `language` stays the main language;
+`languages` (always present, main language first) and `translations` (`{"en": {"name",
+"description"}}`, absent without any) come beside it on media and hibernated media, and are
+written whole on their `POST`/`PATCH`. A live read on `/lives` carries neither and keeps `language` alone. Four batch actions add or remove a language:
+`POST /medias/{media_ids}/actions/resource/languages/add|remove` and their `/hibernation` twins.
+`language_id` and the `language` field of `filter` read "offered in", and `GET /medias/languages`
+lists every listed language. `media_multilingual` in `/companies/preferences` is a back-office
+display switch only.
+
+**Webservices: languages offered and translated texts** (`references/webservices.md`,
+`references/feeds.md`). Webservices 5.28. `metadata.language_ids` lists every language of a
+media, the main one first. `lng` of `playlist`, `rss` and `podcast` keeps the media offered in
+the language, not only those whose main language it is, and returns their translated name and
+description; `not_languages[]` drops a media listing any of them; `languages` lists every
+language offered. `media` takes `lng` to translate the texts, never to filter.
+
+**Player: `lng` picks the language of the title and description** (`references/player-embed.md`).
+`lng=en` shows the English title and description of a media translated in English — title bar,
+Infos block, page `<title>`, `og:` and `twitter:` tags; without a translation in it, the main
+texts. Without `lng`, the language of the starting audio track is tried, then the main texts.
+
+**A video without any audio track ends its transcription `done`, `jobs.outcome` `no_speech`**
+(`references/api.md`, The transcription dictionary). It put the pipeline in `error` before; it now ends like a media
+whose audio carries no speech, without a track and without tokens spent.
+
+Minor because surface is added: a key of `usage`, two keys of `acts`, a value of `service` and of
+`kind`, the `languages` and `translations` of a media, four batch actions, `lng` on `/ws/media` and
+in the player. Code that checks `service` or `kind` against a closed list has a value to add.
+Not in production yet when this entry was written.
+
 ## 5.21.0 — 2026-11-17
 
 **One transcription can set the company dictionary aside, whole or word by word**

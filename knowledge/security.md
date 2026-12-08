@@ -69,6 +69,40 @@ does not pass, and allows cross-origin reads. Treat only that `404` as a failure
 error, a CORS rejection or a `5xx` is inconclusive, and hiding a media on an inconclusive probe
 removes content that would have played.
 
+### Where a referrer-protected media can be embedded
+
+A media with a referrer rule, its own or a global rule of your company, can only be framed by the
+hosts of the rule. The player page says so in its `Content-Security-Policy` (`frame-ancestors`),
+and the viewer's browser enforces it.
+
+**The browser checks every ancestor, not only the parent.** Your page on `www.example.com`, listed
+in the rule, plays. The same page shown inside an iframe of `portal.example.net` does not, until
+`portal.example.net` is in the rule too. Think of intranets and LMS that wrap your site in a frame.
+
+- `example.com` in a rule also covers `www.example.com`, and the other way round. Any other host,
+  `app.example.com` or `example.co.uk` for instance, is matched exactly and needs its own entry
+  for each variant; a wildcard such as `*.example.com` matches nothing,
+- `http` and `https` both pass, on any port,
+- `sltoken_referrer_ids` plays no part here: only the rules of the media count,
+- a media without a referrer rule can be framed from anywhere, and so can a streamout page. So can
+  the waiting screen of a live, which holds no player.
+
+The refusal happens in the browser: `/play` still answers `200`, so the `HEAD` probe above does not
+see it. The browser console gives the reason. Test a nested embed from the real page.
+
+### What the player pages send
+
+The pages a viewer opens carry a `Content-Security-Policy` and
+`Referrer-Policy: strict-origin-when-cross-origin`. For an integration, this means:
+
+- a page runs its own scripts and what they load, nothing else. If a Google Tag Manager container
+  is attached to the player, `gtm.js` loads, but the inline code of a custom HTML tag has to carry
+  the page's nonce,
+- `http://` sub-resources are upgraded to `https://`,
+- the policy does not restrict network destinations: the firewall list below is unchanged,
+- other sites receive the origin of the player page as referrer, never its URL, so a `sltoken` in
+  that URL stays out of their logs.
+
 ## Protecting the platform side
 
 **Webservices.** Calls are checked against a list of authorized server IPs, configured in the back
@@ -95,6 +129,29 @@ a leak, in this order:
 Existing keys are untouched by 5.30: they still carry every right of their user, and answer
 `restricted: false`. Re-create the ones written into integrations with a list, and delete the old
 ones.
+
+### User passwords
+
+`POST /users`, `PATCH /users/{user_id}` and `PATCH /me` check every new password and answer `400
+INVALID_FORM` with one of these in `data.errors`:
+
+| Error | The password |
+| --- | --- |
+| `INVALID_PASSWORD` | is shorter than 12 characters, or than the company's `password_rule_min_size` |
+| `INVALID_PASSWORD__COMPROMISED` | appears in a public list of breached passwords |
+| `INVALID_PASSWORD__CONTEXT` | contains a word of its context: Streamlike, Mediatech, the name of the user's company or of a company above it, the user's login, first name, last name, or the local part of their email |
+
+The context check ignores case, accents, punctuation and the usual substitutions (`@` for `a`,
+`0` for `o`), and skips words shorter than 4 characters. A password already set keeps working:
+only new ones are checked.
+
+The password is kept and compared exactly as typed. Leading and trailing spaces are part of it,
+at creation and at `POST /authent/token/unique` alike: send what the user typed, untrimmed, or a
+password with a trailing space or newline will not sign in.
+
+`password_rule_min_size` in `POST /companies/preferences` accepts 12 to 100; a smaller value
+answers `400 INVALID_FORM` with `INVALID_PASSWORD_RULE_MIN_SIZE` and nothing is written. A
+company that sets nothing reads 12.
 
 ## Domains and addresses to allow through a firewall
 

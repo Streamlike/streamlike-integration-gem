@@ -77,8 +77,12 @@ https://cdn.streamlike.com/eng.k?m=MEDIA_ID&d=137&t=hls&q=720&p=myapp
 | `f` | no | Client fingerprint |
 | `l` | no | Audio track heard over the segment, as a track token (`fr`, `en`, `fr-ad`). Omit it on a media with a single, undeclared audio track |
 
-Call it at short, regular intervals so an abrupt close loses almost nothing, and again on every
-seek, since a jump ends the current segment and starts another. Overlapping segments are expected
+Call it at short, regular intervals, and again on every seek, since a jump ends the current
+segment and starts another. Send the open segment as soon as nothing will extend it: on a pause,
+at the end of the media (its last segment ends on `re` = `d`), and when the page is hidden or
+unloaded, with a request that outlives the page (`fetch` with `keepalive: true`). Otherwise the last
+seconds of every playback are lost, and on a short media they are enough to keep a viewer who
+watched to the end below the completion threshold. Overlapping segments are expected
 and are what makes replays visible. A change of audio track ends the current segment the same way:
 a segment is always heard in one language, so the per-language figures of a multi-track media add
 up.
@@ -90,6 +94,10 @@ Pass the same `user_token` for a given viewer, everywhere:
 - to the player: `&user_token=…` (up to 64 characters, your own value),
 - to `eng.k` as `u`,
 - to `/ws/resume?media_id=…&user_token=…` to read back the last position seen.
+
+The Streamlike player opened with a `user_token` and no `tc` starts on that last position, or from
+the start once the media was watched to its end (a last position in its two closing seconds).
+`/ws/resume` always answers the last position itself: apply the same rule in your own player.
 
 That is what turns anonymous counts into per-viewer figures — resume, per-viewer engagement
 (`GET /analytics/userstats/{media_id}/{user_token}/{from}/{to}`), and token statistics
@@ -431,7 +439,7 @@ From API 5.72, `GET /analytics/impressions/{from}/{to}` sets the impressions of 
 player against the playbacks it started. Each bucket is an object, not a number:
 
 ```json
-{"data": {"48c6eab371919246": {
+{"data": {"COMPANY_ID": {
    "2026-10-12": {"impressions": 4, "playbacks": 2, "playback_ratio": 0.5},
    "2026-10-13": {"impressions": 0, "playbacks": 3}
  }},
@@ -552,6 +560,13 @@ media, so playback events reach your own analytics without any code in your inte
 manages them under `/trackings` and
 `POST /medias/{media_ids}/actions/integration/tracking`.
 
+An identifier takes letters, digits, dot, underscore and hyphen only: `googleanalytics[account]`
+and `at[site_id]` (2 to 64 characters), `googletagmanager[tag]` (2 to 128), `matomo[site_id]`
+(1 to 64); `at[campaign]` takes square brackets as well. `googleanalytics[account]` and
+`at[campaign]`, which may be names (`Renault Group`, `TRACKING INTRA`), also take a space inside
+the name. `matomo[server_url]` is `http://`, `https://` or `//` followed by a host,
+with no path. Anything else answers `400 INVALID_FORM`.
+
 ## Where the numbers will not match
 
 - a media embedded with a non-Streamlike player and no `o.k` call is invisible in the console,
@@ -590,7 +605,12 @@ https://cdn.streamlike.com/ws/rss?playlist_id=PLAYLIST_ID&profile_id=PROFILE_ID
 An mRSS 2.0 feed of a playlist or a company, filtered like `/ws/playlist` (`company_id`,
 `playlist_id`, `lng`, `query`, `orderby`, `sortorder`, `offset` (`page`, deprecated), `pagesize`). Only online media are
 included. Specification: `http://www.rssboard.org/media-rss`. A `playlist_id` always wins over a
-`query`: the search term is read only when no playlist is given.
+`query`: the search term is read only when no playlist is given. As on `/ws/playlist`, a `query`
+over 255 characters answers `404` (webservices 5.30).
+
+`lng` here and on `/ws/podcast` keeps the media offered in that language — main language or any
+other the media lists — and an item whose media is translated in it carries the translated
+`<title>` and `<description>` (webservices 5.28).
 
 Three things in the items are not what a feed reader assumes:
 
@@ -715,6 +735,11 @@ GET /medias/{media_id}/scorm
 
 Returns a SCORM 1.2 package (ZIP) wrapping the media in an iframe — the shape an LMS expects for
 e-learning catalogs.
+
+The player parameters you add to the query string (`skin`, `pid`, `autostart`, `muted`…) are
+written into the address of that iframe. From API 5.89 only the parameters the player knows go
+through: an unknown name and a value sent as a list are dropped, and `med_id`, `permalink` and
+`live_id` are ignored — the package always plays the media of the path.
 
 ## Social platforms
 

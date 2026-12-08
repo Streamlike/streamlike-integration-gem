@@ -22,6 +22,9 @@ except file uploads (multipart).
 
 Three ways in, in order of preference for an integration.
 
+Every call goes over HTTPS. `http://api.streamlike.com` answers `403` ("HTTPS required") and
+redirects nowhere: a client that followed a redirect would already have sent its key in clear.
+
 **Permanent key (recommended).** Created in the back office — avatar menu → API/FTP keys, with an
 optional expiry date and, on a key of type `api`, the "Key rights" block: every right ticked by
 default, and a box greyed out when another ticked right already implies it. Or created through
@@ -182,10 +185,19 @@ curl -G "https://api.streamlike.com/medias" \
   and `custom_fields.<field>` on the playlists — see *Custom fields can be typed, and sorted on*,
 - **`fields[]` must be repeated, one per value.** A comma-joined list answers `400
   INVALID_FIELDS`. Dotted paths select nested fields (`source.duration`),
-- `search` is full text over the resource,
+- `search` is full text over the resource. A term holds 255 characters at most, counted in
+  characters: from API 5.89 a longer one answers `400 INVALID_PARAMETER`, so cut what a visitor
+  typed before you send it,
 - `filter` (API 5.68, on `GET /medias` and `GET /analytics/medias/{from}/{to}`, **not** on
   `GET /lives`, which answers `400 FILTER_NOT_SUPPORTED`) takes one multi-criteria expression —
-  see *Filtering on several criteria* below.
+  see *Filtering on several criteria* below,
+- **a parameter of the wrong shape answers `400`** (API 5.88). A list sent to a filter that takes
+  one value (`search[]=x`, `encoded[]=1`) and a list inside a list (`keyword_ids[0][]=x`) answer
+  `400 INVALID_PARAMETER`; a sort that is not a string (`sorts[0][]=x`) answers `400 INVALID_SORTS`.
+  The answer does not name the parameter. A filter that takes several values still accepts one value
+  or a flat list, and an unknown value of a boolean filter (`encoded=maybe`) is still ignored.
+  Older versions answered `500` for most of these; `encoded[]=1` and the other boolean filters
+  answered `200` with the filter ignored, so check that your code sends them as `encoded=1`.
 
 Responses wrap the payload:
 
@@ -222,7 +234,8 @@ curl -G "https://api.streamlike.com/medias" \
   keywords and playlists, numeric for referrers and ips,
 - **negations keep the media that lack the field**: `tags != X` returns the media without any tag
   too. `countries` is the exception: it reads "playable in", so a media without countries is
-  matched by `=` and `in` and excluded by `!=` and `notIn`,
+  matched by `=` and `in` and excluded by `!=` and `notIn`. `language` reads "offered in" (API
+  5.84): it matches every language a media lists in `languages`, not only its main one,
 - dates take the API format (offset within ±14:00) or `YYYY-MM-DD[THH:MM[:SS]]` read in UTC, and
   compare by range only; a media never played matches no range on `last_playback_at`, so add
   `played = false` (API 5.74) to catch it: the media to archive are
@@ -260,6 +273,9 @@ Validation errors come back as machine-readable codes:
 
 Each endpoint documents its own error codes; `scripts/openapi_lookup.py errors /medias` lists them.
 Match on the code, never on the message text.
+
+A malformed query string is not a form, so it comes back as a bare code, with no `data`:
+`{"message": "INVALID_PARAMETER"}` — see *Listing, paging and shaping*.
 
 **Since API 5.30 the published description declares `401` and `403` on every operation that needs
 authentication** — 250 of the 251, the exception being `POST /authent/token/unique`, which is what
@@ -365,12 +381,16 @@ not.** The `201` body is a pipeline object of the same shape, but here `started_
 between the two endpoints that tests key presence reads those nulls as real values: **test the
 value, not the key**, on anything that may see both.
 
-**The `Content-Type` of a downloaded attachment lies.**
+**The `Content-Type` of a downloaded attachment says little.**
 `GET /medias/{media_id}/attachments/{position}/file` and its hibernation twin answer with bytes,
 and the type is guessed from the file name extension against a short list — everything outside it,
-a `.docx`, a `.zip`, a `.csv`, is served as `video/mpeg`. Use the filename in `Content-Disposition`
-to name and type what you save, and never branch on `Content-Type`. It is long-standing behaviour,
-not a misconfiguration on your side. `GET /medias/{media_id}/scorm` is the honest one:
+a `.docx`, a `.zip`, a `.csv`, a `.bin`, is served as `application/octet-stream` (`video/mpeg`
+before API 5.89). Use the filename in `Content-Disposition` to name and type what you save, and
+never branch on `Content-Type`. Since API 5.87 an attachment written by `POST`/`PATCH` is
+stored under the extension of its **content** — `.pdf`, `.png`, `.jpg` or `.gif`, `.bin` for a
+fetched `url` that is none of them — whatever name you sent (`contract.html` holding a PDF comes
+back as `contract.pdf`): read `filename` and `public_url` from the response rather than rebuilding
+them. Attachments stored earlier keep their name. `GET /medias/{media_id}/scorm` is the honest one:
 `application/zip`, named `scorm12-{media_id}.zip`, and it must not be cached — a tokenized package
 expires after four hours.
 
@@ -437,10 +457,41 @@ media — before 5.66 the half-sent file was taken and the encoding failed later
 **Any container the encoder reads is accepted** (API 5.33): `mp4`, `mov`, `mkv`, `webm`, `avi`,
 `wmv`, `flv`, `mpg`, `ts`, `m2ts`, `mts`, `mxf`, `ogv`, `dv` on the video side, `mp3`, `wav`,
 `m4a`, `aac`, `flac`, `ogg`, `opus`, `aiff`, `wma` on the audio side, and their kin. The extension
-decides the media type, nothing else: a `.m4a` makes an audio media, a `.mov` a video one, and
-`type` in `resource` must agree with it. Before 5.33 the list was short — `mp3` and `wav` for
-audio, fifteen video containers — and everything else answered `400 INVALID_FORM`; if your
-integration converts to mp4 or mp3 before uploading, it no longer needs to.
+decides the media type: a `.m4a` makes an audio media, a `.mov` a video one, and `type` in
+`resource` must agree with it. **The content must not contradict it** (API 5.89): a file sent or
+taken from the FTP watchfolder answers `400 INVALID_FORM` with `INVALID_SOURCE_ENCODE_CONTENT` when
+it carries a video stream for an audio media — a video renamed `.mp3` — or only sound for a video
+media — an mp3 renamed `.mp4`. Cover art embedded in an audio file is not a video stream and is
+accepted. Before 5.33 the list was short — `mp3` and `wav` for audio, fifteen video containers —
+and everything else answered `400 INVALID_FORM`; if your integration converts to mp4 or mp3
+before uploading, it no longer needs to.
+
+**The file itself is read when you send it** (API 5.84): a `media_file` or a `media_ftp_filename`
+that is neither an audio nor a video file — an image, a PDF, a file with no audio and no video
+stream, even named `.mp4` — answers `400 INVALID_FORM` with `INVALID_SOURCE_ENCODE_MEDIA_TYPE`,
+and no media is created. An audio file and a video with no audio track pass. A `media_url` is
+not read at that point: it is downloaded afterwards, and a file that is not a media fails at
+encoding. A hibernation takes any kind of file.
+
+**A file cut short is refused, and the media says why** (API 5.84). An MP4 or MOV whose data stops
+well before the end its header announces — a transfer that broke off, a copy made while the file
+was still being written — used to be encoded as far as it went and published under the full
+duration. It is now refused when more than 2 seconds or 5 % of the announced duration is missing,
+or more than 30 seconds whatever the length:
+
+- a `media_file` or a `media_ftp_filename` answers `400` with the code `INVALID_SOURCE_TRUNCATED`
+  in `message` (not inside `INVALID_FORM`), and two details in `data`, in seconds:
+  `{"message":"INVALID_SOURCE_TRUNCATED","data":{"readable_duration":2011,"announced_duration":3724}}`.
+  No media is created: upload the complete file again,
+- a `media_url` is checked once downloaded: the media goes to `source.encoding_status` `error`
+  and `source.encoding_error` says why, `{"code":"SOURCE_TRUNCATED","readable_duration":2011,
+  "announced_duration":3724}`. The `callbacks` you gave are called with `res=ko` and
+  `error=SOURCE_TRUNCATED`, and the failure email, for an owner who receives them, gives the reason.
+
+`source.encoding_error` is present only while `encoding_status` is `error` and the reason is known;
+it goes as soon as the media leaves the error state (new source, re-encode). `SOURCE_TRUNCATED` is
+the only code today: treat an unknown one as a plain encoding failure. A failed download of a
+`media_url` or an FTP file now calls the callbacks with `res=ko` too, where it used to call nothing.
 
 ### Telling the encoder how hard the video is
 
@@ -618,10 +669,15 @@ Refusals are per media, as for every bulk action: `INVALID_MEDIA_NOT_A_VIDEO`,
 ## Synthetic-voice dubbing
 
 A media can be given an audio track in another language, spoken by synthetic voices from its
-subtitles. It needs the `media_dubbing` company option, which Streamlike enables — without it,
-the dubbing calls answer `400 INVALID_COMPANY_OPTIONS` — and a multi-track media: one still
-publishing a single undeclared audio answers `400 INVALID_MEDIA_MONO_AUDIO` at the launch and at
-the publication, and the `promote` call above lifts it.
+subtitles. From API 5.84 every company can dub, with no option to ask for: the token balance is
+the only bar (before 5.84 the calls answered `400 INVALID_COMPANY_OPTIONS` to a company without
+the `media_dubbing` option). It needs a multi-track media: one still publishing a single
+undeclared audio answers `400 INVALID_MEDIA_MONO_AUDIO` at the launch and at the publication, and
+the `promote` call above lifts it.
+
+The same calls produce an **audio description** (API 5.84 and later): a track read from a
+closed-captions file by one narrator, over an audio track of the media. See *Audio description*
+at the end of this section.
 
 The flow, one track per language:
 
@@ -652,6 +708,13 @@ What to build in:
   speaker and is not spoken,
 - **a language without subtitles is translated first**, and the translated subtitles land on the
   media. The track fails with `TRANSLATION_FAILED` if that step does,
+- **a closed-captions file is a source too** (API 5.84 and later): `source_lang` takes its token,
+  `fr-cc`, and `subtitles` of `dubbing/context` lists it with `captions: true` (false on the
+  others). It is read like any other subtitles — a bracket at the head of a cue, `[Music] …`, is
+  taken for a speaker name and not spoken. Its translation is written as ordinary subtitles of
+  the target language (`it`, not `it-cc`), and a target language that already has subtitles keeps
+  them as the text said. Without `?source=`, the context reads a captions file only when the
+  media has no other subtitles,
 - **states**: `generating`, then `review` (waiting for a listen and a publish), `publishing`,
   `published`. A failed track carries an `error` code; `GENERATION_LOST` and `LINES_PURGED` say
   that nothing can be resumed, and are answered by launching that language again,
@@ -661,7 +724,7 @@ What to build in:
   it answers `400 NOTHING_TO_PUBLISH`,
 - **`DELETE /medias/{media_id}/dubbings/{lang}`** throws away the dubbing work — report,
   corrections, unpublished audio. On a published track the audio track itself stays; remove it
-  through the audio tracks endpoints. The other way round, writing a real track in that language
+  through the audio tracks endpoints. The other way round, writing a real track under that token
   replaces the dubbing,
 - **one operation at a time**, as for the audio tracks: `409` while something runs on the media,
   and `blocked` on `GET /medias/{media_id}/audio-tracks` says what,
@@ -676,7 +739,8 @@ What to build in:
   `error: "TOKENS_EXHAUSTED"`: nothing was generated, launch those languages again once the
   balance covers them,
 - **keeping a speaker's own voice** (`preserve_original: true` on its entry of `speakers`) needs a
-  further option and `voice_consent: true` on the launch, the warrant that the voice may be
+  company option that Streamlike enables (`400 INVALID_COMPANY_OPTIONS` without it) and
+  `voice_consent: true` on the launch, the warrant that the voice may be
   cloned. The voice cast beside it stays required: it speaks when the media gives too little clean
   audio of that speaker, and the track says so per speaker in `original_voice` (`kept`,
   `not_enough_audio`, `failed`). The allowance of such voices is in `dubbing/context`, under
@@ -685,18 +749,78 @@ What to build in:
 The company defaults — languages, voices, how much original sound stays under the voices — are the
 `dubbing_*` preferences of `POST`/`PATCH /companies/preferences`.
 
+### Audio description
+
+API 5.84 and later. The script is a closed-captions file that holds the descriptions and nothing
+else, timed in the silences of the media: upload it as subtitles under the `-cc` token
+(`POST /medias/{media_id}/subtitles/fr-cc`). The launch names it as the source and the
+audio-description token as the one target:
+
+```json
+{"source_lang": "fr-cc", "languages": ["fr-ad"],
+ "speakers": {"fr-ad": {"1": {"gender": "female", "voice": "VOICE_ID"}}},
+ "mix_track": "fr"}
+```
+
+The rest of the flow is the dubbing's, with `fr-ad` as `{lang}`: poll
+`GET /medias/{media_id}/dubbings`, listen on `GET …/dubbings/fr-ad`, correct lines, then
+`POST …/dubbings/fr-ad/publish`. What differs:
+
+- **each cue is said as it is written**, in the language of the script: no translation, and a
+  line is never rewritten to fit its slot. A text too long for its silence is sped up and
+  reported; shortening it is yours to do, with the line preview. A bracket at the head of a cue
+  is said too,
+- **one voice, the narrator**: more than one entry in `speakers`, or `preserve_original`,
+  answers `400 INVALID_SPEAKERS`. `POST /medias/{media_id}/dubbing/sample` with
+  `"source": "fr-cc"` says a description of the media with the voice you are about to pick,
+- **the target stands alone and in the language of the script**: `fr-ad` beside another entry of
+  `languages`, or `en-ad` from `fr-cc`, answers `400 INVALID_LANGUAGES`; a source that is not a
+  `-cc` file answers `400 INVALID_SOURCE_LANG`,
+- **`mix_track` is the audio track under the narrator**, by its token. `media.audio_tracks` of
+  `dubbing/context` lists the published tracks with `description`, true on an audio description:
+  the others are the ones `mix_track` takes. Any other value, an empty string included, answers
+  `400 INVALID_MIX_TRACK`. Left out, it is the track of the language of the script when the media
+  has one, the default track otherwise — `en-cc` laid over the `en` track, dubbed or not, gives
+  `en-ad`. A dubbing ignores the key,
+- **that track is kept at its full level**: `original_sound_level_percent` is 100 whatever you
+  send and may be left out. `same_voice_across_languages` is ignored and the company defaults
+  are not rewritten,
+- **descriptions said over speech are counted before the launch**: a `-cc` entry of `subtitles`
+  in the context carries `speech_overlaps`, `[{index, start_ms, end_ms}]`, its cues that share
+  time with a cue of the ordinary subtitles of the same language. `index` is the 1-based position
+  of the cue and the index of its line in the report of the track. The list is empty when the
+  media has no ordinary subtitles in that language: nothing could be compared,
+- **every dubbed track says what it is**: `kind` is `audio` for a dubbing, `description` for an
+  audio description, which also carries `mix_track` (absent on a dubbing). `fr` and `fr-ad` live
+  side by side on a media, one track per token, and publishing `fr-ad` leaves the `fr` track
+  alone. A real file written on `fr-ad` through the audio tracks endpoints replaces the audio
+  description, not the dubbing `fr`,
+- **once published, the track no longer depends on its script**: the `-cc` file may be replaced
+  or deleted (`DELETE /medias/{media_id}/subtitles/fr-cc`), the track stays on the media and
+  `subtitles_changed_since` stays false,
+- **it is debited in tokens like a dubbing**, on the duration of the media.
+
 ## Tokens
 
 API 5.77 and later; the live estimate, the job restart and the per-media listing from 5.81; what
-a movement was for and the acts from 5.82. The
+a movement was for and the acts from 5.82; the AI requests of the StreamApps from 5.84. The
 automatic transcription, the synthetic-voice dubbing and the subtitles of a live are debited from
 the tokens of the company, a prepaid credit that Streamlike adds to. A launch reserves an
 estimate, the real duration settles it when the act ends, and an act that fails gives its estimate
 back.
 
+From API 5.84 the requests the StreamApps of a company send to an AI draw on the same balance,
+for any company: no option opens them, the balance is the only bar.
+No call of this API launches or estimates such a request: a StreamApp sends it, and it is refused
+there when the balance does not cover it. What this API gives is the reading of what they cost,
+below.
+
 Ask before you launch, with `COMPANY_PREF` or `MEDIA_EDIT`:
 
-- `GET /companies/tokens/balance` answers `balance`, `low` and `threshold`,
+- `GET /companies/tokens/balance` answers `balance`, `low` and `threshold`. Every company has a
+  balance, whatever its options. `low` is true when the balance is under `threshold` and the
+  company already had tokens; a company that never had any reads `balance` 0 and `low` false, so
+  do not read `low` false as "enough": `enough`, below, is the test,
 - `GET /companies/tokens/estimate?service=stt&duration_ms=…&languages=…` (`tts` for a dubbing)
   answers `tokens`, `balance` and `enough`, the very test the launch makes. For a live to be
   subtitled, `duration_ms` is its scheduled window, `languages` counts the language transcribed
@@ -724,27 +848,46 @@ window is open. Ask for the estimate again before the window opens.
 
 Reading what was spent:
 
-- `GET /companies/tokens/movements` (`COMPANY_PREF`) is the ledger, newest first, paged with `page`
-  and `per_page`: `credit`, `reservation`, `settlement` and `release` lines, each with a signed
-  `tokens` and the `balance_after` it. A `credit` line can be negative: Streamlike took tokens
-  back to correct a credit. A live reads as a `reservation` when it starts and a `settlement`
-  when its session ends. From API 5.82 each line says what it was for in `subject`:
+- `GET /companies/tokens/movements` (`COMPANY_PREF`) is the ledger, paged with `page` and
+  `per_page`. From API 5.84 it answers **one entry per act**, and one per credit: the estimate
+  reserved at the launch and what closed it are added up, so an act reserved at 79 tokens and
+  settled at 3 is one entry of −3. `type` says where the entry stands: `credit`, `consumption`
+  (reserved, then settled: `tokens` is the real cost), `pending` (reserved, not settled yet:
+  `tokens` is the estimate) or `released` (the estimate given back whole, the act failed or was
+  cancelled: `tokens` is `0`). A `credit` can be negative: Streamlike took tokens back to
+  correct a credit. Before 5.84 the same call answered one line per movement, typed `credit`,
+  `reservation`, `settlement` or `release`: those three values are gone, as values and as a
+  `type` filter (`400 INVALID_TYPE`). `created_at` is when the entry was opened (the launch);
+  the entries are sorted on the last time they were written about, newest first, and
+  `balance_after` is the balance at that moment, which is also what `from` and `to` bear on. A
+  live reads `pending` when it starts and `consumption` once its session ends. A dubbed track
+  generated a second time is a new act under the same `reference`: each launch is an entry of
+  its own. From API 5.82 each entry says what it was for in `subject`:
   `{kind, media_id, media_name, languages}`, `kind` being `transcription`, `dubbing` or `live`,
-  the name a copy taken when the line was written, and `languages` the subtitle languages of a
-  transcription or of a live, or the voice of a dubbing. `subject` is `null` on a credit, and
-  may be on a line older than 5.82. The language of a plain transcription is detected by the
-  engine: `languages` is empty on its reservation, read it on the settlement,
+  the name a copy taken when the act was last written about, and `languages` the subtitle
+  languages of a transcription or of a live, or the voice of a dubbing. `subject` is `null` on
+  a credit, and may be on an entry older than 5.82. The language of a plain transcription is
+  detected by the engine: `languages` is empty while the entry is `pending`, read it once it is
+  a `consumption`. An AI request (API 5.84) is an entry of `service` `ai`, under a `reference`
+  that starts with `ai:`; its `subject` has two more keys,
+  `{kind: "ai", media_id: null, media_name: null, languages: [], app, nature}`: the StreamApp
+  that asked and the nature of the request, 64 characters at most each, either possibly `null`.
+  `service=ai` filters the ledger on these entries, as `stt` and `tts` do on theirs,
 - `GET /companies/tokens/usage?period=month&from=…&to=…` (`COMPANY_PREF` or
-  `ANALYTICS_REPORTING`) answers one entry per period, empty ones included: `stt`, `tts`,
-  `credits` and `balance_end`. `credits` is net of the corrections, so read it as a signed figure.
+  `ANALYTICS_REPORTING`) answers one entry per period, empty ones included: `stt`, `tts`, `ai`
+  (API 5.84, the tokens the AI requests cost, `0` without any), `credits` and `balance_end`.
+  `credits` is net of the corrections, so read it as a signed figure.
   The window holds 366 days with `period=day` and 600 months with `period=month`; a wider one
   answers `400 WINDOW_TOO_WIDE`,
 - `GET /companies/tokens/acts?from=…&to=…` (API 5.82, `COMPANY_PREF` or `ANALYTICS_REPORTING`)
   is the detail of `usage`: one entry per act and per credit of the window, newest first, paged
-  with `page` and `per_page`, each with `date`, `kind` (`transcription`, `dubbing`, `live` or
-  `credit`), `service`, a signed `tokens`, `media_id`, `media_name` and `languages`. Over the
+  with `page` and `per_page`, each with `date`, `kind` (`transcription`, `dubbing`, `live`, `ai`
+  or `credit`), `service`, a signed `tokens`, `media_id`, `media_name` and `languages`. From API
+  5.84 every entry also carries `app` and `nature`, `null` on anything but an AI request: one
+  entry per request, with the StreamApp that asked and the nature of the request, and no media.
+  A request that cost nothing is not listed. Over the
   same window the `tokens` of the entries add up to the figures of `usage`: it is the call that
-  says which media the tokens of a month went to. The window is the last twelve months by
+  says which media, and which StreamApp, the tokens of a month went to. The window is the last twelve months by
   default and holds 600 months; a wider one answers `400 WINDOW_TOO_WIDE`.
 
 ## Which pipeline encoded a media
@@ -1004,11 +1147,63 @@ made while it runs applies to the next start:
   otherwise.
 
 **A media without speech is not a failure** (API 5.38 and later). When the engine finds no speech
-in the audio — music, silence — the `speechtotext` job ends `done` without a track, and
-`jobs.outcome` on `GET /pipelines` and `GET /pipelines/{pipeline_id}` says why: `no_speech`. It
-is `null` while the job runs, when a track came out, and on every other job type. Before 5.38
+in the audio — music, silence, or a video without any audio track — the `speechtotext` job ends
+`done` without a track, and `jobs.outcome` on `GET /pipelines` and `GET /pipelines/{pipeline_id}`
+says why: `no_speech`. It is `null` while the job runs, when a track came out, and on every other job type. Before 5.38
 that media put the pipeline in `error`; if you were reading the pipeline state to spot a media
 without speech, read this field on the job instead.
+
+## Media in several languages
+
+API 5.84 and later. `language` is still the main language of a media, the one `name` and
+`description` are written in. Two keys come beside it, on `/medias` and `/hibernation`:
+
+```json
+{"language": "fr",
+ "languages": ["fr", "de", "it"],
+ "translations": {"de": {"name": "Mediatech AAA auf Deutsch", "description": "Deutsche Beschreibung"},
+                  "it": {"name": "Mediatech AAA in italiano"}}}
+```
+
+- `languages` lists the languages the media is offered in, the main one first, then the others
+  alphabetically. It is always there and always holds `language`: a media in one language reads
+  `["fr"]`,
+- `translations` holds the name and description in the other languages; `description` is absent
+  from a translation that has none, and the key is absent from a media without translations. Only
+  the name and the description translate — not keywords, credits or custom fields,
+- `POST /medias`, `POST`/`PATCH /medias/{media_id}` and their `/hibernation` twins take both, each
+  **sent whole**: what you leave out is removed, `{}` removes every translation. The server adds
+  the main language and the language of every translation to `languages`; a language taken out
+  loses its translation, unless `translations` brings it back in the same request. A translation
+  needs a `name`, held to the rules of `name` and `description`; a wrong code answers `400
+  INVALID_FORM` with `INVALID_LANGUAGES` or `INVALID_TRANSLATIONS`,
+- a live read on `/lives` carries neither key, and `POST`/`PATCH /lives` take neither: it keeps
+  `language` alone, as before. The language filters still find it,
+- changing `language` refuses nothing: the former main language stays in `languages`, the texts
+  stay as they are, and a translation in the new main language is dropped. Same on
+  `POST /medias/{media_ids}/actions/resource/language`,
+- `POST /medias/{media_id}/duplicate` takes `languages` and `translations` under `overrides`; left
+  out, the copy keeps those of the original,
+- publishing an audio track adds its language to `languages` (the two-letter code, `-ad` / `-cc`
+  left aside); removing a track removes nothing, and subtitles add nothing.
+
+**Batch actions.** `POST /medias/{media_ids}/actions/resource/languages/add` and `…/remove`
+(`ROLE_MEDIA_EDIT`, VOD media that are not archived), and the same under
+`/hibernation/{hibernated_ids}` (`ROLE_HIBERNATION_EDIT`), body `{"language_id": "pl"}`. Adding
+changes nothing else; removing drops the translation in that language too. A media is refused in
+the `400 INVALID_GLOBAL_ACTION` answer when the language is its main language (`INVALID_LANGUAGE`,
+remove only) or when it is a live (`INVALID_MEDIA_MODE`) — and, as on every batch action, the
+other media of the batch **have been processed**: reload the list after a 400.
+
+**Filters read "offered in".** `language_id` and the `language` field of `filter` match a media
+whose `languages` hold the code, main or not; `language != en` drops it. For a media in one
+language nothing changes. `GET /medias/languages` and `GET /hibernation/languages` list every
+language of `languages`.
+
+`media_multilingual`, a `/companies/preferences` boolean off by default, only shows the
+multilingual tools in the back-office: the API, the webservices and the player behave the same
+either way. On the webservices side, `lng` filters and translates (`knowledge/webservices.md`);
+in the player, the `lng` embed parameter picks the title shown (`knowledge/player.md`).
 
 ## Archived media in the webservices
 
@@ -1147,7 +1342,7 @@ player that shows nothing.
 | `Authentication` | Session and single-use tokens |
 | `Me` | Current user, API keys and the roles they are restricted to, notifications, preferences |
 | `Medias` | Media and lives: CRUD, attachments, subtitles, chapters, interactions, audio tracks, synthetic-voice dubbing, covers, SCORM, social push, playback tokens |
-| `Medias - Actions` | Bulk operations on a list of media ids: delete, duplicate, tag, keyword, playlist, visibility, security, re-encode, speech-to-text, audio versions |
+| `Medias - Actions` | Bulk operations on a list of media ids: delete, duplicate, tag, keyword, playlist, visibility, security, re-encode, speech-to-text, audio versions, main language and languages offered |
 | `Medias - Misc` | Creators, languages, custom field and custom action templates |
 | `Organization` | Playlists, tags, keywords, views |
 | `Integration` | Player settings (`pid`), skins, logos, WebTV profiles, tracking accounts |
@@ -1174,8 +1369,10 @@ player that shows nothing.
 | Add subtitles or chapters | `POST /medias/{media_id}/subtitles/{language_id}`, `…/chapters/{language_id}` |
 | Follow an encoding | `GET /pipelines`, and `GET /medias?encoded=1` to know what is playable |
 | Add an audio track | `POST /medias/{media_id}/audio-tracks/{language_id}` |
+| Translate the name and description of a media | `PATCH /medias/{media_id}` with `translations` (and `languages`) |
 | Replace the video, keeping the tracks | `POST /medias/{media_id}/video/replace` |
 | Dub a media into another language | `GET /medias/{media_id}/dubbing/context`, then `POST /medias/{media_id}/dubbings` |
+| Give a media an audio description from a closed-captions file | `POST /medias/{media_id}/subtitles/{language_id}` with a `-cc` token, then `POST /medias/{media_id}/dubbings` with the `-ad` target |
 | Know whether a transcription, a dubbing or the subtitles of a live will be accepted | `GET /companies/tokens/estimate` |
 | Say which media the tokens went to | `GET /companies/tokens/acts` |
 | Read audience | `GET /analytics/playback/{from}/{to}`, `GET /analytics/engagement/{media_id}/connections/{from}/{to}` |

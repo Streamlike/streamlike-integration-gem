@@ -20,6 +20,11 @@ query parameters:
 https://cdn.streamlike.com/play?med_id=MEDIA_ID&autostart=1&muted=1&events=1&active_color=001547
 ```
 
+**Only the parameters of the player survive a redirection.** The password page of a protected media,
+the iframe of a webinar and the scheduler of a streamout rebuild the URL, and keep only the names
+listed under *Every player parameter*, each with a single value. A name of your own is dropped at
+that step, without an error: to label your traffic, use `utm_source`, which is kept.
+
 A **player configuration** created in the back office bundles those options behind one identifier,
 and `&pid=CONFIG_ID` applies it. Prefer it: settings then change without touching your code, and
 one account-wide default applies when no `pid` is given.
@@ -66,6 +71,15 @@ order, without `!important`; a value set unconditionally applies everywhere, pho
 `@media` rules on the same property keep tiers of your own. On iPhone and iPad, THEOplayer adds its
 own mobile layout (centred menus, slightly larger icons) on top of these tiers.
 
+**A skin may load only from allowed places** (API 5.87). `POST /skins` and `POST`/`PATCH
+/skins/{skin_id}` check the stylesheet on upload: an `@import` or a `url()` may point at a relative
+path, the platform CDN, Google Fonts (`fonts.googleapis.com`, `fonts.gstatic.com`) or a `data:` URI
+of a picture or a font, in https, and nowhere else. A font or a picture on your own server is
+refused (`400 INVALID_FORM` with `INVALID_SKIN_IMPORT` or `INVALID_SKIN_URL`): inline it as a
+`data:` URI. `expression()`, `behavior`, `-moz-binding` and `javascript:` URLs are refused too, and
+the file must be UTF-8 (`INVALID_SKIN_CONTENT` otherwise). Comments and CSS escapes do not get a URL
+past the check. A skin already stored keeps being served as it is, until its next upload.
+
 ## Controlling the player from the page
 
 Add `events=1` to the player URL, then talk to the iframe with `postMessage`. Give the iframe an
@@ -95,6 +109,18 @@ id:
 | `["interactions",null]` / `["interactions",true]` | Hide the interactions / show them again, in the language they had |
 | `["chapters",true]` / `["chapters",false]` | Open / close the chapters panel. `["chapters","fr"]` opens it on that language. The player's icon column only shows once playback has started: a panel opened before that appears with it |
 | `["audio","en"]` | Switch to the audio track of a language: its code, or `en-ad` for the audio description. A language the media does not carry changes nothing |
+
+Only the page that embeds the player directly drives it and hears it. The player takes commands
+from the window right above its iframe and posts its events to that page's origin: another iframe
+of the same page, or a page further up that frames yours, gets no answer and has to go through the
+embedding page. A numeric value is a JSON number; a plain decimal string (`["seek","30"]`) is taken
+as its number, anything else is ignored. If the iframe carries `referrerpolicy="no-referrer"` or
+`"same-origin"`, Firefox does not tell the player which page embeds it: the events start once your
+page has sent a first command (`["timecode"]` will do). The `sl-state` `ready` of the first media
+is lost in that case: do not wait for it, the `sl-timecode` answer tells you the player listens.
+A page without an origin of its own — one inside a sandboxed iframe that lacks `allow-same-origin`,
+or a `data:` URL — gets no event at all, since the player has no origin to address: embed the
+player from a page that has one.
 
 The subtitle and audio tracks are known once the media is loaded: send `subtitles` and `audio`
 after `sl-state` `ready`, not before. With `subtitle=0` in the player URL the `subtitles` command
@@ -134,7 +160,10 @@ The live states, in detail:
   waiting room: the player loads at once and posts `live-pending` itself,
 - **the waiting room posts only when `events=1` (or `true`) and the page sits inside an
   iframe.** If it is reached for a live already over, it posts `live-ended` instead — at each
-  reload, like `live-pending`,
+  reload, like `live-pending`. Like the player, it posts to the origin of the embedding page
+  only. Where the browser does not tell it that origin (Firefox with `referrerpolicy="no-referrer"`
+  or `"same-origin"` on the iframe), it stays silent until your page sends it a message, and
+  answers with the state: send one at each `load` event of the iframe (`["timecode"]` will do),
 - **`live-waiting` is not a pause.** No `pause` is sent when the segments stop, and the `ready`
   of the reloads that probe the live behind the cover are not sent either, until the next
   `play`,
@@ -187,12 +216,19 @@ https://cdn.streamlike.com/oembed?url=<url-encoded player URL>&format=json
 
 The returned `html` is already responsive. `format=xml` is available too.
 
+Insert `html` in the page as it comes. The address of its iframe is HTML-escaped: asked with
+`maxwidth` or `maxheight`, the `src` reads `…?med_id=…&amp;max_width=300`, which a browser reads
+back as `&`. If you take the `src` out of it, parse `html` as HTML rather than with a pattern. An
+error asked in `format=xml` answers an XML document, `<error>Not Found</error>`, where it used to
+answer an empty body.
+
 ## Every player parameter
 
 Values are read from the URL, or from the player configuration behind `pid` — the two are
 equivalent, and a parameter in the URL overrides the configuration. Booleans are `0` or `1`.
 Colours are hexadecimal without `#`. When a parameter accepts either a language code or a boolean,
-`1` means "follow the browser language".
+`1` means "follow the browser language". A number outside the range of its parameter is ignored,
+like a value of the wrong type: the parameter falls back on the configuration or the default.
 
 The last two columns say whether the parameter applies to a Streamlive (live channel) and to a
 Streamout (scheduled broadcast).
@@ -204,7 +240,7 @@ Streamout (scheduled broadcast).
 | `autostart` | bool | Automatic media start, with sound when the browser allows it, muted otherwise (see "Choosing parameters that matter") | 0 | yes | no |
 | `background_audio` | bool | Switches to the lowest quality available if a video is playing but not visible | 0 | yes | yes |
 | `background_color` | RRGGBB | Changes the background color behind the video and the poster. Takes an HTML color without the #. E.g. FF01F8 | - | yes | yes |
-| `background_opacity` | integer | Only in combination with a background_color. Overrides the opacity setting of the background color. 0: transparent, 100: opaque | 100 | yes | no |
+| `background_opacity` | 0-100 | Only in combination with a background_color. Overrides the opacity setting of the background color. 0: transparent, 100: opaque | 100 | yes | no |
 | `buttons_color` | RRGGBB | Changes the color of the overlaid buttons. Takes an HTML color without the #. E.g. FF01F8 | FFFFFF | yes | no |
 | `chapter` | language code / bool | Forces the language or disables the display of chapters. E.g. chapter=fr or chapter=0 | 1 | no | no |
 | `chapters_usethumb` | bool | Shows or disables the thumbnail | 1 | no | no |
@@ -225,6 +261,7 @@ Streamout (scheduled broadcast).
 | `live_dvr` | bool | Accepted for compatibility; the current player does not read it. The rewind window comes from the live itself: about 45 minutes when it was created with live[dvr]=true, about 100 seconds otherwise (API default: false since API 5.30) | 1 | yes | no |
 | `live_id` | string | Identifier of the live or "stream name" | - | yes | no |
 | `live_wait` | integer | Seconds between two reloads of the waiting room shown before a live starts. 0: no waiting room, the player loads at once and waits for the stream itself | 15 | yes | no |
+| `lng` | language code | Language the title and the description of the media are shown in (title bar, Infos block, page `<title>`, `og:` and `twitter:` meta tags), when the media holds a translation in it, else the main texts: the audio track is not tried. Without `lng`, the language of the starting audio track is tried, then the main texts. Two letters, any case; any other value is ignored | - | no | no |
 | `logo` | bool | Whether to show the logo | 1 | yes | yes |
 | `logo_alpha` | 0-100 | Overrides the transparency setting, only if the logo is defined from a logo_url parameter | 100 | yes | yes |
 | `logo_id` | integer | applies the logo referenced by the ID | - | yes | yes |
@@ -232,8 +269,8 @@ Streamout (scheduled broadcast).
 | `logo_position` | lb lt rt rb | Overrides the position setting (r: right, t: top, b: bottom, l: left), only if the logo is defined from a logo_url parameter | rt | yes | yes |
 | `logo_url` | url | Overrides the URL of the logo image | - | yes | yes |
 | `loop` | bool | Loops the media | 0 | no | no |
-| `max_height` | integer | Sets a height limit for the transcodes made available for adaptive streaming. Combined with inline_throttling, the strictest rule prevails | - | yes | yes |
-| `max_width` | integer | Sets a width limit on the transcodes made available for adaptive streaming. Combined with inline_throttling, the strictest rule prevails | - | yes | yes |
+| `max_height` | integer, 1 or more | Sets a height limit for the transcodes made available for adaptive streaming. Combined with inline_throttling, the strictest rule prevails | - | yes | yes |
+| `max_width` | integer, 1 or more | Sets a width limit on the transcodes made available for adaptive streaming. Combined with inline_throttling, the strictest rule prevails | - | yes | yes |
 | `med_id` | string | encrypted media_id | - | no | no |
 | `mosaic` | bool | Shows or disables the mosaic | 1 | no | no |
 | `muted` | bool | Starts the media muted. With `autostart=1`, guarantees a silent start instead of the sound attempt | 0 | yes | yes |
@@ -260,7 +297,7 @@ Streamout (scheduled broadcast).
 | `streamlike_mp_starttc` | integer | Position (in seconds) where the video should start | 0 | no | no |
 | `subtitle` | language code / bool | Forces the language or disables the display of subtitles. The -cc suffix targets the language's closed captions. E.g. subtitle=fr, subtitle=fr-cc or subtitle=0 | 1 | no | yes |
 | `subtitle_deep_links` | language code / bool | Forces the language or disables the display of subtitle search. E.g. subtitle_deep_links=fr or subtitle_deep_links=0 | 1 | no | yes |
-| `subtitles_size` | integer | Font height in em | - | no | yes |
+| `subtitles_size` | number, 0 to 20 | Font height in em | - | no | yes |
 | `swfskin` | id | Plain-text ID of the skin to use | - | no | no |
 | `t` | string | Position where the video should start. Accepted formats: hh:mm:ss.000 or shorter | 0 | no | no |
 | `tc` | string | Position where the video should start. Accepted formats: hh:mm:ss.000 or shorter | 0 | no | no |
@@ -269,7 +306,7 @@ Streamout (scheduled broadcast).
 | `tv` | bool | Removes the controls and the play button and forces automatic playback. Interactions stay visible but are not clickable. Default and non-editable setting for a streamout | 0 | yes | no |
 | `user_token` | string(64) | Identifies a specific user by permanently assigning them the same token | - | yes | yes |
 | `utm_source` | string | Your own label for where the traffic comes from (a newsletter, a campaign, a partner site), e.g. utm_source=newsletter-october. Reported with the playback and shown in the referrer statistics instead of the referring page, which browsers usually cut down to its origin. Free text, trimmed, first 100 characters kept | - | yes | yes |
-| `volume` | float | Volume setting from 0.0 to 1.0 | 1.0 | yes | yes |
+| `volume` | float, 0.0 to 1.0 | Volume setting from 0.0 to 1.0 | 1.0 | yes | yes |
 | `waveform` | bool | Audio media: shows the interactive waveform skin drawn from the media's sound. `0` restores the cover display, `1` forces the skin on a media that carries an uploaded cover. No effect when the media has no peaks file (see below) | 1 | no | no |
 | `waveform_color` | RRGGBB | Accent color of the waveform; the background shade is derived from it. Takes an HTML color without the #. E.g. FF01F8 | 44B0A7 | no | no |
 
@@ -291,6 +328,9 @@ Streamout (scheduled broadcast).
   `controls=0`, `play_button=0`, `logo=0`, `icons_position=none` remove pieces one by one,
 - **Accessibility**: `audio_lng=en` forces an audio track, `audio_lng=en-ad` its audio
   description, `chapter=fr` and `interaction=fr` force those languages,
+- **A multilingual site**: `lng=en` shows the English title and description of a media translated
+  in English, the same value your pages pass to `/ws/playlist`; pair it with `audio_lng=en` and
+  `subtitle=en` for the sound and the subtitles,
 - **`user_token`** ties playback events to one viewer, which is what makes resume and per-viewer
   engagement possible — see `knowledge/analytics-and-feeds.md`,
 - **`tv=1`** strips the controls and forces playback, the signage mode.

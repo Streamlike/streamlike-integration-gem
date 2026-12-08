@@ -47,7 +47,9 @@ Two rules that follow from that table, and that no integration may break:
 - **the REST API never runs in a browser, a mobile app or anything the end user controls.** An API
   key acts as the user who created it — with every right of that account unless the key was
   restricted to a list of roles (API 5.30): reading it out of a bundle means handing over
-  everything the key may do. Front ends talk to your own backend; your backend talks to the API,
+  everything the key may do. Front ends talk to your own backend; your backend talks to the API.
+  The API backs this up: a browser on any other site than the Streamlike back-office gets no
+  CORS answer from it, so a cross-origin call fails before it reads anything,
 - **the webservices are the read path; the API is for writes and for what must stay protected.**
   Anything a visitor's page view or app screen needs — a catalog page, a media page, a player, a
   search, a feed — reads `/ws/*`. They are anonymous, read the published catalog from an index

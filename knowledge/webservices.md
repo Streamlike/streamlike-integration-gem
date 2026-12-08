@@ -165,8 +165,8 @@ repeating the parameter — `playlist_id[]=ID1&playlist_id[]=ID2` — and the re
 | `playlist_id` / `view_id` / `company_id` | The source of the media |
 | `offset` (`page`, deprecated), `pagesize` | Offset and count (see above) |
 | `orderby`, `sortorder` | Sorting (see above) |
-| `query`, `search_fields[]` | Full-text search. Fields: `id`, `name`, `description`, `credits`, `keywords`, `customs`, `transcription`, `permalink`, `subtitle` |
-| `lng` | Restrict to a language |
+| `query`, `search_fields[]` | Full-text search. Fields: `id`, `name`, `description`, `credits`, `keywords`, `customs`, `transcription`, `permalink`, `subtitle`. A `query` holds 255 characters at most: from webservices 5.30 a longer one answers `404`, like any invalid parameter |
+| `lng` | Keeps the media **offered in** that language — main language or any other listed in `metadata.language_ids` — and returns each one's name and description in that language when it is translated (webservices 5.28; before, the main language only and no translation). `all` turns it off |
 | `country` | Restrict to a country |
 | `encoded` | Keep only media whose encoding is finished |
 | `multiple_audio` | `1` keeps only multi-track media, `0` only single-track ones, absent does not filter |
@@ -174,7 +174,7 @@ repeating the parameter — `playlist_id[]=ID1&playlist_id[]=ID2` — and the re
 | `encoding_version` | `2` keeps only the media published by encoding-v2, `1` only those published by the legacy encoder, absent does not filter. A media publishing nothing carries no version and is returned by neither value; an unknown value answers `404`. **Webservices 5.20 and later** |
 | `not_media_ids[]` | **Exclude specific media** — repeat the parameter, one id per occurrence. `metadata.size` is corrected accordingly, so paging stays consistent |
 | `not_playlist_ids[]`, `not_view_ids[]` | Exclude whole playlists or views |
-| `not_languages[]`, `not_countries[]` | Exclusions by language or country |
+| `not_languages[]`, `not_countries[]` | Exclusions by language or country. A media is dropped as soon as it lists one of the languages, main or not (webservices 5.28) |
 | `forceplaylist` | Keeps only the media filed in at least one playlist, dropping those filed nowhere. Redundant with `playlist_id`, which already implies it. Accepts `true`/`false` or `1`/`0`. **Webservices 5.20 and later** — before that, `0` and `1` were read inverted |
 
 Response shape:
@@ -215,7 +215,13 @@ block. Against a server older than 5.20, ask for JSON when you pass a `query`.
 ```
 GET /ws/media?media_id=MEDIA_ID
 GET /ws/media?permalink=PERMALINK
+GET /ws/media?media_id=MEDIA_ID&lng=en
 ```
+
+`lng` (webservices 5.28) asks for the name and the description in that language: when the media
+holds a translation in it, `global.name` and `global.description` carry it (a translation without
+a description keeps the main one); otherwise the main texts come back. It never filters — the
+media is returned whatever its languages.
 
 ```json
 {"media": {
@@ -259,6 +265,9 @@ Fields worth knowing:
 - `global.is_tokenized`, `has_password`, `is_secured` tell you whether a plain player URL will
   play; see `knowledge/security.md`,
 - `global.is_multiple_audio` marks media carrying several audio tracks,
+- `language_ids` lists every language the media is offered in, the main one first (the language
+  `name` and `description` are written in), then the others alphabetically (webservices 5.28;
+  before, the main language alone). Take the first entry when you need one language,
 - `global.encoding_version` says which encoder produced the files the media publishes: `2` for the
   current pipeline, `1` for the legacy one (webservices 5.20 and later). See the warning below
   before comparing it,
@@ -509,8 +518,10 @@ empty: `{"language_ids":[]}`, `{"country_ids":[]}`.
 account, on the same page. Normalise before feeding both into one lookup table — this is the
 mistake these two services collect.
 
-Two more things. The code counted is the **main language of a media**, the one field set on the
-media itself: subtitle and audio-track languages are not in there, read `/ws/media` for those. And
+Two more things. The codes counted are the **languages a media is offered in** — its main
+language and the others it lists in `metadata.language_ids` (webservices 5.28; before, the main
+language alone) — so every code returned finds at least one media through `lng`. Subtitle
+languages are not in there, read `/ws/media` for those. And
 **the criterion is that the media is encoded, not that it is online** — a media whose visibility
 window has closed still contributes its language. Use these lists to build a selector, not to
 decide what a visitor can watch.
