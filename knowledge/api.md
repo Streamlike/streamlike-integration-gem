@@ -274,6 +274,12 @@ Validation errors come back as machine-readable codes:
 Each endpoint documents its own error codes; `scripts/openapi_lookup.py errors /medias` lists them.
 Match on the code, never on the message text.
 
+**Every answer carries an `X-Request-Id` header**, refusals and errors included. Send your own
+`X-Request-Id` on a call and the answer carries it back, as long as it is 1 to 128 characters of
+`A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`; anything else is replaced by an id of 32 hexadecimal
+characters. Log it on your side, and quote it when you ask Streamlike support about a call: it
+finds that call in our logs, and the encoding or dubbing it started.
+
 A malformed query string is not a form, so it comes back as a bare code, with no `data`:
 `{"message": "INVALID_PARAMETER"}` — see *Listing, paging and shaping*.
 

@@ -7,6 +7,12 @@ patch for corrections that change nothing you would have written differently.
 The same version is published to both distributions — the Claude skill and the Gemini gem — from
 the same source.
 
+## 6.1.0 — 2026-12-09
+
+**Every API answer carries an `X-Request-Id` header** (`references/api.md`, Status codes and
+errors). Send your own, 1 to 128 characters of `A-Za-z0-9._:-`, and it comes back on the answer;
+quote it to Streamlike support to have that call found in our logs.
+
 ## 6.0.0 — 2026-12-08
 
 **New passwords follow a stricter policy** (`references/security.md`, User passwords): 12
