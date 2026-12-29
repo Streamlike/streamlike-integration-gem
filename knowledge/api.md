@@ -45,13 +45,91 @@ curl -X POST "https://api.streamlike.com/authent/token/unique" \
      -d "login=LOGIN" -d "password=PASSWORD"
 ```
 
-Answers `200` with a token, or `400 INVALID_LOGIN_PASSWORD`.
+Answers `200` with a token, `400 INVALID_LOGIN_PASSWORD`, or, after repeated failures, `429`; `503`
+is possible too (see *Rate limits* below).
+
+**A company that asks for a second factor: the password alone gives no token** (API 5.105 and
+later). When the user's company has two-factor authentication turned on —
+`authentication_two_factor_methods` not empty in `GET /companies/preferences` (before 5.105,
+`authentication_two_factor` other than `none`) — the right login and password answer `403`, and
+from API 5.106 the answer carries what the second step needs:
+
+```json
+{
+  "message": "TWO_FACTOR_REQUIRED",
+  "data": {
+    "challenge": "9f2c…",
+    "methods": ["totp", "email", "sms"],
+    "recovery_code": true,
+    "expires_in": 600
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `challenge` | An opaque string that stands for the password just checked. Send it back as received, keep it in memory only. It gives one token |
+| `methods` | The second factors this user can use, in the order to offer them: `totp` (the code of their authentication app), `email`, `sms`. Never empty |
+| `recovery_code` | `true` when one of the user's recovery codes is accepted in place of a code |
+| `expires_in` | Seconds the challenge is good for. Read it, do not hard-code it |
+
+The `403` is not a failed attempt and says the password was right; a wrong password still answers
+`400 INVALID_LOGIN_PASSWORD`. No code has been sent at this point. Then:
+
+1. let the user pick a method when `methods` holds more than one,
+2. for `email` or `sms`, ask for the code. Nothing to ask for `totp` nor for a recovery code,
+
+   ```bash
+   curl -X POST "https://api.streamlike.com/authent/two-factor/code" \
+        -H "Content-Type: application/json" \
+        -d '{"challenge":"CHALLENGE","method":"email"}'
+   ```
+
+   `204`: the six-digit code went to the address of the account, or to its verified phone number.
+   Asking again sends a new code, and the former one stops working,
+3. trade the challenge and what the user typed for the token. The password is not sent again.
+
+   ```bash
+   curl -X POST "https://api.streamlike.com/authent/two-factor/token" \
+        -H "Content-Type: application/json" \
+        -d '{"challenge":"CHALLENGE","code":"123456"}'
+   ```
+
+   `200` with the same object as `POST /authent/token/unique` answers. `code` is the code that was
+   sent, the six digits of the authentication app, or a recovery code: one field for the three, sent
+   as typed. A recovery code is used up, and the user is told by mail.
+
+| Answer | On | What to do |
+| --- | --- | --- |
+| `400 INVALID_FORM` with `INVALID_TWO_FACTOR_CODE` | `…/token` | Wrong code. Let the user type again, on the same challenge |
+| `400 INVALID_FORM` with `INVALID_TWO_FACTOR_CHALLENGE` | both | The challenge is unknown, expired, already used, opened through another caller, or no longer stands (the password changed, the user was disabled, the second factor was turned off). One answer for all: start again from `POST /authent/token/unique` |
+| `400 INVALID_FORM` with `MANDATORY_CHALLENGE`, `MANDATORY_METHOD`, `MANDATORY_CODE` or `INVALID_METHOD` | both | A field is missing, or `method` is neither `email` nor `sms` |
+| `400 METHOD_NOT_OFFERED` | `…/code` | `method` is not one of `data.methods`. A bare code, no `data` |
+| `429 TOO_MANY_CODES` | both | Too many wrong codes, or too many codes sent, for this user. Until `Retry-After` has elapsed even the right code is refused, and a code sent before is void: after the wait, ask for a new one. The challenge itself stands until it expires. Two codes sent at once on one challenge are verified one after the other: the call that has to wait gets this answer with a `Retry-After` of one second, its code neither read nor counted — send it again |
+| `429 TOO_MANY_ATTEMPTS`, `429 TOO_MANY_REQUESTS`, `503 SERVICE_UNAVAILABLE` | both | As on `POST /authent/token/unique`: wait for `Retry-After` (see *Rate limits*) |
+| `502 CODE_NOT_SENT` | `…/code` | The e-mail or the SMS could not leave. Offer another method, or try again |
+
+The wrong codes and the sendings are counted per user, together with those of the sign-in to the
+back-office: a user who used up their attempts there is refused here, and the other way round.
+
+A client that reads only the status and the message of the `403` behaves as before 5.106: it stops
+there. What runs unattended still calls with a permanent key, which asks for no second factor. A
+company created from 5.105 on starts with the second factor by e-mail turned on — except a
+Streamlike Eco company, whose users sign in through its identity provider — so an integration that
+signs users in with their password must handle this `403`, not treat it as a generic refusal.
 
 **Session token**, for an application already authenticated as a user: `POST
 /authent/token/session` issues one, `DELETE /authent/token/session` revokes it. It lasts a day and
 never exceeds the token that asked for it: called with a restricted key, it carries the same list
 of roles and ends no later than the key. Deleting the key that asked for it revokes it at once,
 renewals included.
+
+A new password or a new two-factor phone number on the user closes their other sessions too (API
+5.91): every session token of theirs is revoked — single-use tokens, day tokens, the
+back-office's, and the ones minted from a permanent key — except the one that made the change and
+the tokens it was minted from. Permanent keys keep working. A session token you minted from a key
+can therefore answer `401 NO_SUCH_TOKEN` at any time: mint a new one from the key and retry the
+call once. If the key itself answers `401`, stop.
 
 Store keys the way you store database passwords: environment or secret manager, never in a repo, a
 mobile bundle or front-end JavaScript. Rotate by creating a new key and deleting the old one
@@ -105,7 +183,10 @@ order they bite:
   every right of the account; a key it creates or edits never ends after it does (a later
   `expiration`, or none, is brought back to its own); an `ftp` key is refused with `400
   INVALID_TYPE` unless its list grants `FTP_ACCESS`. A restricted key cannot change the account's
-  password or two-factor phone number either: `PATCH /me` answers `403`,
+  password, two-factor phone number, e-mail or login either, nor ask for the SMS that verifies a
+  number: `PATCH /me`, `PATCH /users/{user_id}` on itself and `/me/phone_number/verification`
+  answer `403`, even with the current password (see *Changing a password, a phone number or an
+  e-mail* below),
 - **the field exists on `api` keys only.** Sent on an `ftp` key, at creation or on edit, it answers
   `400 INVALID_FORM` with `UNKNOWN_FIELDS` — the same answer an older server gives, since it does
   not know the field,
@@ -140,6 +221,253 @@ read-only field.
 Existing keys are untouched: they carry every right of their user, as before, and answer
 `restricted: false` with no `roles` field. Nothing changed for `ftp` keys. Check the published
 description before relying on this: an older server refuses `roles` with `UNKNOWN_FIELDS`.
+
+### Creating a user with its key
+
+API 5.106 and later. A server that creates the accounts of its own users can get, in the same call,
+the permanent key it will call the API with in their name: `POST /users` takes an optional
+`api_key` object.
+
+```bash
+curl -X POST "https://api.streamlike.com/users" \
+     -H 'X-Streamlike-Authorization: streamlikeAuth token="YOUR_KEY"' \
+     -H "Content-Type: application/json" \
+     -d '{"login":"jane.doe","password":"PASSWORD","email":"jane@example.org",
+          "firstname":"Jane","lastname":"Doe","is_enabled":true,
+          "company_id":"COMPANY_ID","group_ids":["GROUP_ID"],
+          "api_key":{"name":"portal","roles":["MEDIA_VIEW"],"expiration":"2027-09-07T00:00:00Z"}}'
+```
+
+`api_key` takes the fields of `POST /me/keys` except `type` — the key is always an `api` one:
+`name` (mandatory), `roles` (optional) and `expiration` (optional). The `201` is the user, plus
+`api_key`: the key as `POST /me/keys` answers one, `token` included, whatever `fields[]` you ask
+for.
+
+- **`api_key.token` is shown in that answer only.** Neither `GET /users/{user_id}` nor
+  `GET /me/keys` gives it again: store it before doing anything else,
+- **`api_key` is not a field of the user.** Strip it before posting the object back:
+  `PATCH /users/{user_id}` and `PATCH /me` answer `400 INVALID_FORM` with `UNKNOWN_FIELDS`. A key
+  for an account that already exists is created by its user, through `POST /me/keys`,
+- **the roles are capped twice**: a role of the list must be held by the new user through its
+  groups, and by you. Any other answers `400 INVALID_FORM` with `INVALID_ROLES`. Without `roles`,
+  the key carries every right of the user, now and later — unless the groups you gave the user
+  hold rights you do not hold yourself: the key then comes back restricted to the roles you both
+  hold. Read `api_key.restricted` and `api_key.roles` in the `201` rather than assume,
+- **a restricted key passes its limits on here too**: the new key takes its list at most, and never
+  ends after it does,
+- **the company of the user must carry the `sl_api_access` option**: otherwise `400 INVALID_FORM`
+  with `API_KEY_NOT_AVAILABLE`,
+- **a key refused, and no user is created.** The key is validated as on `POST /me/keys`
+  (`MANDATORY_NAME`, `INVALID_NAME`, `INVALID_EXPIRATION`, `INVALID_ROLES`; `UNKNOWN_FIELDS` if you
+  send `type`; `INVALID_API_KEY` for anything but an object), and its errors come with those of the
+  user,
+- **left out or `null`, no key is created** and the answer is the user alone. A key created with a
+  user that is not enabled answers `401` until the user is.
+
+### Changing a password, a phone number or an e-mail
+
+API 5.99 and later. A key alone no longer moves the credentials of an account: the call also
+carries a password, in a write-only field `current_password`, sent in clear as typed.
+
+| Call | Asks for `current_password` when it | Whose password |
+| --- | --- | --- |
+| `PATCH /me` | sets `password`, or changes `phone_number` (from API 5.105, removing the verified number also asks for a code of a current factor: see *Proving a current second factor*) | the account's own |
+| `PATCH /users/{user_id}` | sets `password`, or changes `phone_number`, `email` or (API 5.104) `login` of the user edited | **the caller's**, the user the key belongs to — not the user edited |
+
+```bash
+curl -X PATCH "https://api.streamlike.com/users/USER_ID" \
+     -H 'X-Streamlike-Authorization: streamlikeAuth token="YOUR_KEY"' \
+     -H "Content-Type: application/json" \
+     -d '{"email":"new.address@example.com","current_password":"PASSWORD_OF_THE_KEY_OWNER"}'
+```
+
+- **missing**: `400 INVALID_FORM` with `MANDATORY_CURRENT_PASSWORD`; **wrong**: `400 INVALID_FORM`
+  with `INVALID_CURRENT_PASSWORD`. Nothing of the call is saved,
+- **five wrong passwords in 15 minutes**, counted per user across both endpoints, and the next call
+  that needs one answers `429` with `{"message": "TOO_MANY_CURRENT_PASSWORD_ATTEMPTS"}` and a
+  `Retry-After` header in seconds — the right password included. A right one clears the count. Do
+  not retry `INVALID_CURRENT_PASSWORD` in a loop: ask the human again,
+- **the value already stored is not a change**, and the other fields (names, avatar, groups,
+  `is_enabled`) ask for nothing; before 5.104, neither did `login`,
+- **a user of a company that signs in through its SSO** has no password to give: such a change on
+  `/users/{user_id}` answers `403`. `PATCH /me` was already closed to them,
+- **a restricted key or an impersonated session** still gets `403` on `PATCH /me` for a password or
+  a phone number, whatever `current_password` says, and (API 5.104) on `PATCH /users/{user_id}` on
+  its own user for any of the four values.
+
+**An integration that creates and runs the accounts of its clients** has no password to send for
+them. Ask Streamlike for the role `USER_CREDENTIALS_MANAGE` on the account your integration uses,
+then call with a key restricted to a role list that names it — `roles` on `POST /me/keys`, with
+`USER_EDIT` and nothing your provisioning does not need:
+
+```bash
+curl -X POST "https://api.streamlike.com/me/keys" \
+     -H 'X-Streamlike-Authorization: streamlikeAuth token="YOUR_KEY"' \
+     -H "Content-Type: application/json" \
+     -d '{"type":"api","name":"Provisioning","roles":["USER_VIEW","USER_EDIT","USER_CREDENTIALS_MANAGE"]}'
+```
+
+- that key sets `password`, `phone_number`, `email` and `login` on `PATCH /users/{user_id}` **without
+  `current_password`**, for the users of the subsidiaries of its company — the client companies the
+  integration created or runs — whether or not they sign in through an SSO,
+- **the users of the integration's own company still need the password**, and so does a key that
+  carries every right of its user (no `roles`), a back-office session, or `PATCH /me`,
+- each such change is written to the action journal of the client's company, under the name of the
+  account the key belongs to,
+- the role is implied by no other: a key gets it only by naming it, and only if its account holds it.
+
+Without that role, an integration that writes the e-mail, password, phone number or login of an account
+needs the password of the account its key belongs to, kept with the same care as the key. A server
+older than 5.99 answers `400 INVALID_FORM` with `UNKNOWN_FIELDS` to `current_password`: check the
+published version before sending it.
+
+**A new phone number of your own is verified by SMS first** (API 5.104). On `PATCH /me`, and on
+`PATCH /users/{user_id}` when the user is yourself, a new `phone_number` (not `null`) also needs
+proof that you hold it:
+
+1. `POST /me/phone_number/verification` with `phone_number` (E.164, `+33612345678`, a mobile line)
+   sends a six-digit code by SMS and answers `204`. The code is short-lived; a new request replaces
+   it,
+2. `POST /me/phone_number/verification/confirm` with `phone_number` and `code` answers `204`: that
+   number is verified, for one change, for as long as a code lives,
+3. `PATCH /me` with `phone_number` and `current_password` sets it.
+
+- without the proof, or with a proof for another number or already used: `400 INVALID_FORM` with
+  `PHONE_NUMBER_NOT_VERIFIED`. The proof is looked at only once `current_password` is right, so
+  fix the password error first,
+- removing the number (`null`), sending the one already stored, or setting the number of
+  **another** user takes no SMS,
+- the verification endpoints answer `400 INVALID_FORM` with `INVALID_PHONENUMBER` (missing or
+  invalid, or not a mobile line: a landline, a premium-rate number) or, on the confirmation,
+  `INVALID_CODE` (wrong or expired, or sent to another number); `503 SMS_UNAVAILABLE` when the SMS
+  could not be sent; `403` to a restricted key, an impersonated session or a user of a company
+  that signs in through its SSO,
+- they are bounded, with `429 TOO_MANY_ATTEMPTS` and `Retry-After` in seconds: the SMS per user,
+  together with the two-factor codes of the sign-in, and per number whoever asks; the codes tried
+  per user, the right one included (past the limit the pending code is dropped: ask for a new
+  SMS). No limit is published as a figure (see *Rate limits*). Wait for `Retry-After`; never loop
+  on these. When the service that counts is unavailable, both answer `503 SERVICE_UNAVAILABLE` with
+  `Retry-After`, and no SMS goes, no code is looked at.
+
+Code written for 5.99 that sends a new number with the right `current_password` alone gets
+`PHONE_NUMBER_NOT_VERIFIED` from 5.104 on: the person who holds the phone has to type the code.
+
+**Two-factor codes are texted only to a verified number** (API 5.105). A `phone_number` written
+through `POST /users` or `PATCH /users/{user_id}` by an administrator is stored, but until its holder
+verifies it the user receives the codes by e-mail; a number already on an account before 5.105 keeps
+receiving them. The holder verifies a number already on the account with the same two calls, with
+their own key: the right code makes it the verified one, no `PATCH /me` needed. `GET /me` carries
+`phone_number_verified_at`, the date the number was proven, absent while it is not (and for a number
+trusted because it predates 5.105). It is read-only: strip it before posting the object back to
+`PATCH /me`, which answers `400 INVALID_FORM` with `UNKNOWN_FIELDS`.
+
+### The second factors a company allows
+
+API 5.105 and later. `GET`, `PATCH` and `POST /companies/preferences` carry
+`authentication_two_factor_methods`, a list of any of `totp` (an authentication app), `email` and
+`sms`. The API answers it in that order, and leaves it out when no second factor is asked; an empty
+list turns the second factor off. At sign-in, to the back-office or through
+`POST /authent/token/unique` (see *Authentication*), the user chooses among the allowed
+factors they can use: the app once set up, the SMS on a verified number only; a user left with none
+gets the code by e-mail.
+
+- **`authentication_two_factor` remains, as the former form of the list** (`none`, `email`, `sms`,
+  `email_sms`). Written, it replaces the whole list, `totp` included: `none` turns every second factor
+  off. Sent with the list, the list wins, so posting back an object you read keeps working,
+- **read, `authentication_two_factor` is absent when the list holds `totp`**, which it cannot
+  express. Do not take its absence for "no second factor": read `authentication_two_factor_methods`,
+  and on a server older than 5.105, which does not send the list, fall back to the former key,
+- **an authentication app is set up and turned off in the back-office only**, by the user on their
+  My account screen. `POST /me/totp/setup`, `/verify` and `/disable` serve that screen and answer
+  `403` to any API key, restricted or not: an integration cannot enrol or remove a user's app,
+- **`GET /me` carries `totp_enabled_at`**, absent while the user has no app. Read-only: strip it
+  before posting the object back to `PATCH /me`,
+- **the app comes with ten recovery codes** (API 5.105), each good once in place of a code of the
+  app, handed over and drawn again on the same My account screen (`POST /me/totp/verify`,
+  `POST /me/totp/recovery-codes`, `403` to any API key). `GET /me` carries
+  `recovery_codes_remaining`, `0` included, absent while the user has no app. Read-only: strip it
+  before posting the object back to `PATCH /me`.
+
+### Proving a current second factor
+
+API 5.105 and later. In a company that asks for a second factor at sign-in, a password alone no
+longer moves the SMS to another number: the call also carries `current_factor_code`, a write-only
+code of a factor the user holds. A user with no app nor verified number still holds one: the e-mail
+address of the account. Read `current_factor_methods` in `GET /me` first:
+
+- **absent**: no code is asked. Only a company without a second factor asks for none,
+- **present**: the factors the code may come from, among `totp` (the six digits the app shows),
+  `recovery_code` (one of the app's recovery codes, used up), `sms` and `email`; `["email"]` for a
+  user with no app nor verified number. For `sms` and `email`, ask for the code first:
+
+```bash
+curl -X POST "https://api.streamlike.com/me/factor-code" \
+     -H 'X-Streamlike-Authorization: streamlikeAuth token="YOUR_KEY"' \
+     -H "Content-Type: application/json" \
+     -d '{"method":"email"}'
+```
+
+`POST /me/factor-code` sends the code to the verified number (`sms`) or to the account's address
+(`email`) and answers `204`. A method that is not in `current_factor_methods` answers
+`400 METHOD_NOT_OFFERED`; `429 TOO_MANY_CODES` with `Retry-After` (the sendings count with the
+codes of the sign-in), `502 CODE_NOT_SENT`, `503 SERVICE_UNAVAILABLE` with `Retry-After`; `403` to a
+restricted key, an impersonated session and the users of a company that signs in through its SSO.
+
+Where the code is asked, when the company texts two-factor codes (`sms` in
+`authentication_two_factor_methods`), whatever factors the user has:
+
+| Call | Asks for `current_factor_code` when it |
+| --- | --- |
+| `POST /me/phone_number/verification/confirm` | proves a number other than the verified one; `current_password` is asked too |
+| `PATCH /me` | removes the verified `phone_number` |
+| `PATCH /users/{user_id}` on the key owner's own account | the same as `PATCH /me` for `phone_number`; and, whenever the company asks for a second factor, a new `email`, since the address receives codes |
+
+- **to change a number**: `POST /me/phone_number/verification`, then
+  `POST /me/phone_number/verification/confirm` with the SMS code, `current_password` and
+  `current_factor_code`, then `PATCH /me` with the new number and `current_password` only: the
+  verified number needs no code,
+- **on the confirmation, the password and the factor code are checked once the SMS code is known right**;
+  refused, the SMS code stays valid for another try,
+- **missing**: `400 INVALID_FORM` with `MANDATORY_CURRENT_FACTOR_CODE`; **wrong**:
+  `INVALID_CURRENT_FACTOR_CODE`. Wrong codes count against the attempts of the sign-in: past five,
+  `429 TOO_MANY_CODES` with `Retry-After`. Ask the human again rather than retrying,
+- **`current_factor_methods` is read-only**: strip it before posting the object back to `PATCH /me`,
+  which answers `400 INVALID_FORM` with `UNKNOWN_FIELDS`. A server older than 5.105 answers the same
+  to `current_factor_code`.
+
+The back-office screens use the same code to set up an authentication app; those routes stay closed
+to API keys.
+
+### Resetting a lost second factor
+
+API 5.105 and later. When a user has lost their phone or their app, an administrator of the company
+resets their second factor:
+
+```bash
+curl -X POST "https://api.streamlike.com/users/USER_ID/two-factor/reset" \
+     -H 'X-Streamlike-Authorization: streamlikeAuth token="YOUR_KEY"' \
+     -H "Content-Type: application/json" \
+     -d '{"current_password":"PASSWORD_OF_THE_KEY_OWNER"}'
+```
+
+- **answers `200` with the user**. Its phone number stays on the account but is no longer verified,
+  its authentication app and recovery codes are revoked, and all its sessions are closed: session
+  tokens are revoked, **its permanent API keys keep working**,
+- **the user receives a mail** naming who reset it, with a link good once for 24 hours to enrol a new
+  factor among those the company allows. Until then, the sign-in sends its code by e-mail,
+- **needs `USER_EDIT`** and the caller's own `current_password` (same errors and same `429` as in
+  *Changing a password, a phone number or an e-mail*). The password is judged first: a wrong or
+  missing one answers `400` before the user is even looked up,
+- **then refused with `403`**: `INVALID_USER` for the caller's own account, `USER_HOLDS_MORE_ROLES`
+  for a user holding a role the caller lacks, `USER_SIGNS_IN_WITH_SSO` for a user whose company signs
+  in through its SSO, `USER_EMAIL_RECENTLY_CHANGED` for seven days after someone else changed the
+  user's e-mail address (the Streamlike support resets meanwhile). A user outside the caller's
+  company answers `404`. A restricted key or an impersonated session gets `403` before anything else,
+- **moving the address of another user** through `PATCH /users/{user_id}` mails the former address
+  (who changed it, and to what) and kills a lost password link already sent there. It is refused,
+  `400 INVALID_FORM` with `USER_TWO_FACTOR_RESET_PENDING`, while a reset of that user's second factor
+  waits for a new factor, even once the enrolment link expired (the Streamlike support may then),
+- **written in the action log** of the company as `two_factor_reset`.
 
 ## Conventions
 
@@ -259,9 +587,10 @@ curl -G "https://api.streamlike.com/medias" \
 | `206` | Partial content, a slice of the collection |
 | `400` | Invalid or missing values, details in the body |
 | `401` | No or invalid token — or a write during a maintenance window (`API_OFFLINE`), see below |
-| `403` | Authenticated, but not allowed on this resource |
+| `403` | Authenticated, but not allowed on this resource — or `TWO_FACTOR_REQUIRED` on `POST /authent/token/unique`, the right password of a user who owes a second factor, with the challenge to go on with (see *Authentication*) |
 | `404` | Unknown resource or endpoint — **also returned when you may not see it** |
 | `409` | Conflict, e.g. an encoding operation already running on that media, or a live scheduled while the platform is `quiet` (`PLATFORM_QUIET`, see below) |
+| `429` | Too many wrong attempts or calls: wait the seconds of `Retry-After` — `TOO_MANY_CURRENT_PASSWORD_ATTEMPTS` (see *Changing a password, a phone number or an e-mail*), `TOO_MANY_ATTEMPTS` (on the phone number verification, see the same section, and on sign-in, see *Rate limits* below), `TOO_MANY_CODES` (on `current_factor_code` and `POST /me/factor-code`, see *Proving a current second factor*, and on the second step of a sign-in, see *Authentication*) and `TOO_MANY_REQUESTS` (see *Rate limits*) |
 | `5xx` | Server side, retry later |
 
 Validation errors come back as machine-readable codes:
@@ -284,8 +613,9 @@ A malformed query string is not a form, so it comes back as a bare code, with no
 `{"message": "INVALID_PARAMETER"}` — see *Listing, paging and shaping*.
 
 **Since API 5.30 the published description declares `401` and `403` on every operation that needs
-authentication** — 250 of the 251, the exception being `POST /authent/token/unique`, which is what
-issues a token in the first place. Nothing changed at runtime: both answers were always possible,
+authentication** — all but the sign-in routes, `POST /authent/token/unique` and, from 5.106,
+`POST /authent/two-factor/code` and `POST /authent/two-factor/token`, which are what issues a token
+in the first place. Nothing changed at runtime: both answers were always possible,
 they were simply missing from the description, so a client generated from an older copy of the
 OpenAPI file has no branch for either. Regenerate yours and handle both — a generator that only
 emits the declared responses was, until then, producing clients that treated an expired token as an
@@ -303,6 +633,125 @@ One restriction worth knowing before you build around it: **deleting a live is n
 customer accounts.** `DELETE /lives/{media_id}` requires a platform-scope role, and the bulk
 delete refuses a live too, with `MANDATORY_ROLE`. Stopping a live is yours
 (`POST /lives/{media_id}/stop`); removing it afterwards goes through Streamlike support.
+
+## Rate limits
+
+From API 5.103 the platform caps what one caller can do in a given time. Beyond a limit the call is
+refused, changes nothing, and tells you how long to wait:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 240
+
+{"message": "TOO_MANY_ATTEMPTS"}
+```
+
+`Retry-After` is a number of seconds, at least 1. Wait that long, then send the same call again.
+Retrying sooner only earns another `429`.
+
+```js
+if (res.status === 429) {
+  const seconds = Number(res.headers.get('Retry-After')) || 60;   // no header: back off anyway
+  await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  return send();
+}
+```
+
+| `message` | Where | Counted |
+| --- | --- | --- |
+| `TOO_MANY_ATTEMPTS` | `POST /authent/token/unique` | Failed attempts, per login and address, and per address alone |
+| `TOO_MANY_ATTEMPTS` | `POST /authent/two-factor/code` and `…/token` (API 5.106) | Wrong codes and challenges that open nothing, per address, with the failed logins of that address |
+| `TOO_MANY_CODES` | `POST /authent/two-factor/code` and `…/token` (API 5.106) | Codes sent and wrong codes, per user, with those of the sign-in to the back-office |
+| `TOO_MANY_ATTEMPTS` | Any endpoint, on a refused token, in place of the `401` | Refused tokens, per address; a valid token is never refused, a call without a token is not counted |
+| `TOO_MANY_ATTEMPTS` | `POST /me/phone_number/verification` and `…/confirm` (API 5.104) | SMS sent, per user with its two-factor codes and per number whoever asks; codes tried, per user |
+| `TOO_MANY_REQUESTS` | Any endpoint | Every request, per user; per address for a call that identifies nobody |
+
+**Failed logins.** Repeated failures for one login from one address close that login from that
+address, and attempts come back over time. Repeated failures from one address close it for every
+login. Only failures count: a success is not counted and gives the login its attempts back, and an
+unknown login is treated like any other.
+
+- **once refused, even the right password answers `429`.** The password is not looked at, so a `429`
+  says nothing about it. Do not tell a user their password is wrong, and do not let them keep
+  trying: show the wait,
+- **a backend that signs users in shares one address.** Its users' failures add up, and enough of
+  them lock everybody out of this endpoint for a while. Name each user's address instead (below).
+  Stop retrying on `INVALID_LOGIN_PASSWORD`, which never fixes itself, and use a permanent key for
+  what runs unattended: it does not go through this door,
+- **a call a browser marks as cross-site is not refused, but it is counted apart.** That covers a
+  page of your own site calling the API. Its failures have their own ceilings, per address and per
+  login, so a third-party page cannot use up the attempts of the servers behind that address, nor
+  block one of their logins, and the reverse holds too.
+
+**A backend that signs its users in.** If your server calls `POST /authent/token/unique` with
+the login and password your users type into your own portal, send the address of each user in
+`X-Streamlike-Client-IP`, and a key of your own in `X-Streamlike-Authorization` that carries the
+`LOGIN_RELAY` role. Streamlike grants that role on request, to a group of your company; then give it
+to the key your server holds. The failures of each user then count on that user's address, and
+one visitor can no longer lock the others out.
+
+```http
+POST /authent/token/unique
+X-Streamlike-Authorization: streamlikeAuth token="<your relay key>"
+X-Streamlike-Client-IP: 203.0.113.42
+Content-Type: application/json
+
+{"login": "jane@example.org", "password": "…"}
+```
+
+- **send the address you saw yourself**: the one your own load balancer hands you, never a header
+  the browser could write. The API believes your key, so a wrong address only fools your own
+  limits: the addresses you name are counted for your key alone, apart from the same addresses
+  calling the API by themselves or through another server,
+- **only the users of the company of the key are signed in.** Any other login, known or not,
+  answers `400 INVALID_LOGIN_PASSWORD`, its password never looked at,
+- **without a valid key carrying the role, the header is ignored**: the attempt counts on your
+  server's address, as if the header were not there. A malformed address is ignored the same way,
+- **the answers do not change**: `200` with the token, `400 INVALID_LOGIN_PASSWORD`, `429` with
+  `Retry-After` and `503`. Show your user the wait of a `429`, which is theirs alone now,
+- **users whose company asks for a second factor answer `403 TWO_FACTOR_REQUIRED` with a
+  challenge** (API 5.106, see *Authentication*): your portal asks them for the code and finishes
+  with `POST /authent/two-factor/code` and `POST /authent/two-factor/token`. **Send the same two
+  headers on both**: a challenge opened through your relay key is only taken from that key, and
+  answers `INVALID_TWO_FACTOR_CHALLENGE` to anyone else, your own server without the headers
+  included. On a server older than 5.106 the `403` carries no `data`, and such users cannot sign
+  in through a portal.
+
+**Refused tokens.** When an address has presented too many refused tokens, the next refused token
+answers `429 TOO_MANY_ATTEMPTS` instead of the `401` it would have got. **A valid token is never
+refused by this limit**, whatever its address: other clients behind that address keep working. A
+call without a token is not counted.
+
+The trap is a client that waits for a `401` to sign in again: an expired token can get this `429`
+instead, through no fault of its own, if something else on the address used up the count. On a call
+that carried a token, treat `TOO_MANY_ATTEMPTS` like that `401`, after the wait: let `Retry-After`
+elapse, then renew the token or sign in again. Sending the same token back only gets it refused
+again.
+
+**Overall rate.** Counted per user: all the keys and tokens of a user share one count, along with
+the calls that user makes from the back office. Creating more keys or session tokens adds no
+room, and a person working in the back office draws on the same count as a key of theirs. Give an
+integration that must not be slowed by another a dedicated user. Workers on one user share its
+count: when one of them gets a `429`, pause them all, or they will spend the wait being refused. To
+send fewer calls in the first place, use the `Medias - Actions` family, which takes a list of ids,
+instead of a loop of single calls.
+
+**No limit here is published as a figure, and all of them may change.** Never pace a client against
+a number: follow `Retry-After`.
+
+**The published description declares `429` on the sign-in routes and on a few routes of `/me` and
+`/users` only, and any endpoint can answer it.** A generated client has no branch for the others, so handle it once, in the layer
+that sends your requests, rather than per operation.
+
+**`503` on `POST /authent/token/unique`.** When the service that counts attempts is unavailable, the
+call answers `503 SERVICE_UNAVAILABLE` with a `Retry-After` header. The password was not looked at,
+so this says nothing about it: show a temporary failure and send the call again after the delay.
+The two `/authent/two-factor/*` routes answer the same way, and the code was not looked at either.
+
+The webservices (`/ws/*`) carry no key and do not count against the overall rate. The delivery
+network in front of them keeps a ceiling of its own per address, which can also answer `429`, and
+that answer is not this JSON: do not count on a body or a `Retry-After` there, back off and try
+again. What a viewer meets in the player is in `knowledge/security.md`.
 
 ## Maintenance windows
 
@@ -342,7 +791,9 @@ maintenance".
 
 **This is the one `401` worth retrying.** Tell them apart on the message, never on the status:
 `API_OFFLINE` means come back later and your key is fine, while any other `401` means the
-credentials are the problem and retrying with the same key will never work. Code that reads `401`
+credentials are the problem and retrying with the same key will never work. The one nuance is a session
+token you minted from a key you still hold: a password or phone number change can revoke it at any
+time, and the cure is a new session token from the key, not a retry with the old token. Code that reads `401`
 as "my key died" will wake somebody up at every maintenance window, and code that retries every
 `401` will hammer the platform with a dead key.
 
@@ -1345,8 +1796,8 @@ player that shows nothing.
 
 | Tag | What lives there |
 | --- | --- |
-| `Authentication` | Session and single-use tokens |
-| `Me` | Current user, API keys and the roles they are restricted to, notifications, preferences |
+| `Authentication` | Session and single-use tokens, the second factor of a sign-in by login and password |
+| `Me` | Current user, API keys and the roles they are restricted to, phone number verification, codes proving a current second factor, notifications, preferences |
 | `Medias` | Media and lives: CRUD, attachments, subtitles, chapters, interactions, audio tracks, synthetic-voice dubbing, covers, SCORM, social push, playback tokens |
 | `Medias - Actions` | Bulk operations on a list of media ids: delete, duplicate, tag, keyword, playlist, visibility, security, re-encode, speech-to-text, audio versions, main language and languages offered |
 | `Medias - Misc` | Creators, languages, custom field and custom action templates |
@@ -1358,7 +1809,7 @@ player that shows nothing.
 | `Streamout` | Scheduled broadcast channels |
 | `Streamlink` | Short URLs bound to a media |
 | `Social` | Linked YouTube / Dailymotion accounts |
-| `Identity` | Users, groups, company preferences, dubbing voices, tokens |
+| `Identity` | Users, the key created with a user and the reset of their second factor, groups, company preferences, dubbing voices, tokens |
 | `Hibernation` | Archived media and their actions |
 | `Helpdesk`, `Resources`, `Ftp`, `Tools` | Tickets, reference lists, FTP files, short URLs |
 
@@ -1367,6 +1818,9 @@ player that shows nothing.
 | Goal | Call |
 | --- | --- |
 | Give an integration a key limited to what it does | `POST /me/keys` with `roles`, then `GET /me` with the new key |
+| Sign a user in with their password when their company asks for a second factor | `POST /authent/token/unique`, then on `403 TWO_FACTOR_REQUIRED` `POST /authent/two-factor/code` (for `email` or `sms`) and `POST /authent/two-factor/token` |
+| Create a user and get the key to call the API in their name | `POST /users` with `api_key`, and keep `api_key.token` from the `201` |
+| Change your own two-factor phone number | `POST /me/phone_number/verification`, then `…/confirm`, then `PATCH /me` with `current_password` |
 | Create a media with its file | `POST /medias` (multipart) |
 | Publish / unpublish | `PATCH /medias/{media_id}` with `visibility.state` = `online`, `offline`, `archived` |
 | Put media in a playlist | `POST /medias/{media_ids}/actions/organization/playlist` |

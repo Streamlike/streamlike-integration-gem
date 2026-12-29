@@ -17,6 +17,25 @@ Four mechanisms, combinable, all configured per media in the back office or thro
 Token protection may be combined with referrer or IP-group protection: enable it with dynamic token
 generation, then pass the authorized ids in the player URL.
 
+**Wrong passwords are limited**, per media and address, and per address whichever media it tries.
+Over a limit, the password page answers `429` with `Retry-After` and shows "Too many attempts, please
+try again later", and even the right password waits. The media itself never closes to its audience,
+but viewers behind a shared address (a company network, a school) share the count, and a viewer who
+gets in does not clear it: it expires by itself. If the service that counts is unavailable, the page
+answers `503` with `Retry-After` and shows "Service temporarily unavailable, please try again later",
+without looking at the password: a password-protected media cannot be opened for that time.
+
+**The password goes through the player's own form.** `POST /password` answers `403` to a cross-site
+call, before anything is counted and without looking at the password. The player's form in an
+ordinary iframe on your site is accepted: it posts to the player's own domain. A form hosted outside
+the player cannot submit the password, and neither can a player in an `<iframe sandbox>` without
+`allow-same-origin`: add that token if you sandbox the player of a password-protected media.
+
+**Reports are limited too.** Too many submissions of the player's report form (`report=1`) from one
+address answer `429`, every submission counted whatever the media it names. So do too many reports
+of one media, from one address or from all addresses together. Either way the viewer sees the
+form's error message and nothing is sent.
+
 Nothing here survives a viewer filming their screen. Referrer protection is nonetheless the
 practical answer to bandwidth theft: without it, anyone can copy your embed code — or the direct
 file URL if you built your own HTML5 player — and have the traffic billed to your account.

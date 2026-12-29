@@ -404,7 +404,11 @@ States are `online`, `offline` and `archived`. Bulk changes go through
 ## Housekeeping
 
 - **retries**: a `5xx` deserves a retry with backoff; a `400` never does — read
-  `data.errors` and fix the payload,
+  `data.errors` and fix the payload. A `429` means stop: pause every worker on the same user or the
+  same address for the seconds in `Retry-After`, then carry on where you stopped. The refused call
+  changed nothing. `TOO_MANY_ATTEMPTS` on a call carrying a key is the exception: that key was
+  refused, as with a `401`, so after the wait replace it rather than resending it
+  (`knowledge/api.md`, *Rate limits*),
 - **maintenance windows**: every answer carries `X-Sl-Platform-Mode`. In `quiet` the pipeline
   runs as usual, the encodings it launches are simply held and start by themselves once the
   platform is `open` again. In `frozen` an ingest pipeline is all writes, so the window stops it

@@ -7,6 +7,160 @@ patch for corrections that change nothing you would have written differently.
 The same version is published to both distributions — the Claude skill and the Gemini gem — from
 the same source.
 
+## 8.0.0 — 2026-12-21
+
+**A new phone number of your own is verified by SMS first, and the login asks for the current
+password too** (`references/api.md`, section "Changing a password, a phone number or an e-mail").
+API 5.104. Major: code that sends a new number with the right `current_password` alone now gets
+`PHONE_NUMBER_NOT_VERIFIED` until the person who holds the phone types the code.
+
+- `POST /me/phone_number/verification` (`phone_number`, a mobile line) sends a six-digit code, and
+  `POST /me/phone_number/verification/confirm` (`phone_number`, `code`) verifies the number for one
+  change; `INVALID_PHONENUMBER`, `INVALID_CODE`, `503 SMS_UNAVAILABLE`, `403` to a restricted key,
+  an impersonated session or an SSO company, `429 TOO_MANY_ATTEMPTS` with `Retry-After` (the SMS
+  per user with the two-factor codes and per number, the codes tried per user: the rate limits of
+  7.1.0, no figure published), `503 SERVICE_UNAVAILABLE` with `Retry-After` when the service that
+  counts is unavailable,
+- `PATCH /me`, and `PATCH /users/{user_id}` on yourself, refuse a new non-null `phone_number`
+  without that proof: `400 INVALID_FORM` with `PHONE_NUMBER_NOT_VERIFIED`, looked at once
+  `current_password` is right; removal, the same number, or another user's number take no SMS,
+- `PATCH /users/{user_id}` asks for `current_password` with a new `login` as well,
+- `PATCH /users/{user_id}` on yourself answers `403` to a restricted key or an impersonated session
+  for any of the four values, as `PATCH /me` already did.
+
+**An e-mail address moved by someone else holds back the reset of a second factor**
+(`references/api.md`, *Resetting a lost second factor* and the `current_factor_code` table). API
+5.105: `PATCH /users/{user_id}` on another user's `email` mails the former address and kills a pending
+lost password link, and is refused with `USER_TWO_FACTOR_RESET_PENDING` while a reset of that user's
+second factor waits for a new factor, even once the enrolment link expired; `POST /users/{user_id}/two-factor/reset` answers `403 USER_EMAIL_RECENTLY_CHANGED` for
+seven days after such a change. On the key owner's own account, `PATCH /users/{user_id}` asks for
+`current_factor_code` like `PATCH /me`: to remove the verified number when the company texts codes,
+and, in any company asking for a second factor, for a new `email`.
+
+**A sign-in by login and password goes through a second step when the company asks for a second
+factor** (`references/api.md`, *Authentication*, the relay list and the table of *Rate limits*, the
+`403` and `429` rows of *Status codes and errors*, the endpoint map). API 5.105 and 5.106: when the
+company asks for a second factor (`authentication_two_factor_methods` not empty), the right login
+and password on `POST /authent/token/unique` answer `403 TWO_FACTOR_REQUIRED`, not counted as a
+failed attempt, with `data`: `challenge`, `methods` (`totp`, `email`, `sms`), `recovery_code` and
+`expires_in`. `POST /authent/two-factor/code` (`challenge`, `method` at `email` or `sms`) sends a
+code, `204`; `POST /authent/two-factor/token` (`challenge`, `code`) gives the token for the code
+sent, the code of the authentication app or a recovery code. `INVALID_TWO_FACTOR_CODE`,
+`INVALID_TWO_FACTOR_CHALLENGE` (start again from the password), `METHOD_NOT_OFFERED`,
+`429 TOO_MANY_CODES` per user with the sign-in of the back-office, `502 CODE_NOT_SENT`, and the
+`429` and `503` of `POST /authent/token/unique`. A relay sends `X-Streamlike-Client-IP` and its
+`LOGIN_RELAY` key on the three calls: a challenge opened through a relay is only taken from it. A
+company created from 5.105 on starts with the second factor by e-mail turned on, except a
+Streamlike Eco company. Major because the single-use token recipe, and the relay built on it, now
+stop at a `403` for those users until the second step is written; a permanent key asks for no
+second factor.
+
+**A user created with its API key** (`references/api.md`, new section *Creating a user with its
+key*, the `Identity` row of the endpoint map). API 5.106: `POST /users` takes an optional `api_key`
+object (`name`, `roles`, `expiration`: the fields of `POST /me/keys` but `type`) and answers the key
+in `api_key`, its value in `api_key.token` shown in that `201` only. Roles capped by the groups of
+the new user and by the caller (without `roles`, every right of the user, or the roles both hold
+when the user holds more than the caller), a restricted calling key handing down its list and its
+end date at most; `API_KEY_NOT_AVAILABLE` without the `sl_api_access` option; a key refused and no user is
+created. `api_key` is not a field of the user: strip it before posting the object back.
+
+**Two-factor codes are texted only to a verified number** (`references/api.md`, "Changing a
+password, a phone number or an e-mail"). API 5.105: a number set through `POST /users` or by an
+administrator is stored, but codes go by e-mail until its holder verifies it with the two
+`/me/phone_number/verification` calls above; a number already on an account before 5.105 keeps
+receiving them. `GET /me` gains the read-only `phone_number_verified_at`: strip it before posting
+the object back.
+
+**The second factors a company allows, as a list** (`references/api.md`, new section, *Authentication*,
+the relay list of *Rate limits*). API 5.105:
+`authentication_two_factor_methods` on `/companies/preferences`, any of `totp` (an authentication
+app), `email`, `sms`; an empty list asks for none, and a new company starts at `["email"]`
+(the e-mail default above). `authentication_two_factor` is kept: written, it replaces the whole list; sent with the
+list, the list wins; read, it is absent when the list holds `totp`, so a client that reads only the
+former key must not take its absence for "no second factor". The app is set up and turned off on
+the back-office My account screen only: `POST /me/totp/setup`, `/verify` and `/disable` answer `403`
+to any API key. `GET /me` gains the read-only `totp_enabled_at`: strip it before posting the object
+back.
+
+**Recovery codes of the authentication app** (`references/api.md`, *The second factors a company
+allows*). API 5.105: ten one-time codes, handed over by `POST /me/totp/verify`, that stand for a code
+of the app to sign in or to turn it off; `POST /me/totp/recovery-codes` draws new ones. Like the rest
+of `/me/totp/*`, back-office screen only, `403` to any API key. `GET /me` gains the read-only
+`recovery_codes_remaining`, absent while the user has no app: strip it before posting the object
+back.
+
+**Proving a current second factor** (`references/api.md`, new section, the `PATCH /me` row of
+*Changing a password, a phone number or an e-mail*, the `Me` row of the endpoint map). API 5.105: when
+the company asks for a second factor and texts two-factor codes, whatever factors the user has (the
+e-mail stands for a user with no app nor verified number), `POST /me/phone_number/verification/confirm`
+for a number other than the verified one asks for `current_password` and `current_factor_code`, and
+`PATCH /me` asks for `current_factor_code` to remove the verified number; `400 INVALID_FORM`
+with `MANDATORY_CURRENT_FACTOR_CODE` or `INVALID_CURRENT_FACTOR_CODE`, `429 TOO_MANY_CODES` past five
+wrong codes. The new number set after its confirmation needs no code. `GET /me` gains the read-only
+`current_factor_methods` (`totp`, `recovery_code`, `sms`, `email`; `["email"]` for a user with no
+other factor), absent in a company without a second factor:
+strip it before posting the object back. `POST /me/factor-code` sends the code by SMS or e-mail
+(`204`, `400 METHOD_NOT_OFFERED`, `429`, `502 CODE_NOT_SENT`, `503`). An integration that changes a
+user's phone number now fails where it used to work.
+
+**Resetting a lost second factor** (`references/api.md`, new section, the `Identity` row of the
+endpoint map). API 5.105: `POST /users/{user_id}/two-factor/reset`, with `USER_EDIT` and the caller's
+`current_password`, untrusts the user's number, revokes its app and recovery codes and closes its
+sessions; its permanent keys keep working. The user gets a mail with a 24-hour enrolment link.
+The caller's password is judged before the user is looked up; then `403 INVALID_USER` (oneself), `USER_HOLDS_MORE_ROLES`, `USER_SIGNS_IN_WITH_SSO`, `404` outside the
+company, `429 TOO_MANY_CURRENT_PASSWORD_ATTEMPTS`.
+
+Not in production yet when this entry was written.
+
+## 7.1.0 — 2026-12-15
+
+**Rate limits** (`references/api.md`, new section; `references/security.md`;
+`cookbook/server-ingest.md`). API 5.103: `429` with `Retry-After`, in seconds. `TOO_MANY_ATTEMPTS` on
+`POST /authent/token/unique` after repeated failures, where even the right password is refused until
+the wait is over, and in place of the `401` of a refused token when its address has presented too
+many of them: a valid token is never refused, and a client that waits for a `401` to sign in again
+treats this `429` the same way after the wait. `TOO_MANY_REQUESTS` on any endpoint beyond the overall
+rate of a user, all its keys, tokens and back-office session together. No limit is published as a
+figure. `POST /authent/token/unique` and the media password page answer `503` with `Retry-After` when
+the service that counts is unavailable. Cross-site calls to `POST /authent/token/unique` are not
+refused but have their own ceiling per address; `POST /password` answers them `403`, so a form hosted
+outside the player, or an `<iframe sandbox>` without `allow-same-origin`, can no longer submit the
+password, while the player's form in an ordinary iframe still can. The report form of the player answers `429` per address, every call
+counted, whatever the media it names. A backend that signs its users in through
+`POST /authent/token/unique` names each user's address in `X-Streamlike-Client-IP`, with a key that
+carries the `LOGIN_RELAY` role, granted by Streamlike: its users' failures then count apart, and it
+signs in the users of the company of the key only. Wait for `Retry-After`, then send the same call again. Minor because it is
+behaviour added: nothing an integration already does changes meaning, but a client with no branch for
+`429` now has one to write. Not in production yet when this entry was written.
+
+## 7.0.0 — 2026-12-15
+
+**A key alone no longer moves the credentials of an account** (`references/api.md`, new section
+"Changing a password, a phone number or an e-mail", and the 429 row of Status codes and errors).
+API 5.99: `PATCH /me` asks for `current_password` to set `password` or change `phone_number`;
+`PATCH /users/{user_id}` asks for it to set `password` or change `phone_number` or `email` of the
+user edited, and there it is the caller's own password, not the edited user's. Missing or wrong, the
+call answers `400 INVALID_FORM` with `MANDATORY_CURRENT_PASSWORD` or `INVALID_CURRENT_PASSWORD`;
+five wrong ones in 15 minutes and the next answers `429 TOO_MANY_CURRENT_PASSWORD_ATTEMPTS` with
+`Retry-After`. A caller of a company signing in through its SSO gets `403` on such a change. Major
+on its own: a provisioning script that wrote these fields with a key now fails until it sends the
+password — or, for an integration that creates and runs the accounts of its clients, until it calls
+with a key restricted to a role list naming `USER_CREDENTIALS_MANAGE`, a role Streamlike grants on
+request: such a key needs no password for the users of its subsidiaries, and each change is written
+to their company's action journal. Not in production yet when this entry was written.
+
+## 6.2.0 — 2026-12-10
+
+**A password or two-factor phone number change closes the user's other sessions**
+(`references/api.md`, Session token, and the `401` worth retrying). API 5.91.
+
+- a new `password` or `phone_number` through `PATCH /me` or `PATCH /users/{user_id}`, or the lost
+  password page, revokes every session token of the user except the one that made the change and
+  the tokens it was minted from: `401 NO_SUCH_TOKEN` afterwards,
+- permanent keys are not touched: a session token minted from a key comes back with
+  `POST /authent/token/session`,
+- the same phone number sent again, or any other field, closes nothing.
+
 ## 6.1.0 — 2026-12-09
 
 **Every API answer carries an `X-Request-Id` header** (`references/api.md`, Status codes and
